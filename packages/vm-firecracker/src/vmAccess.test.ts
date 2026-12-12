@@ -14,7 +14,7 @@ const hasAclTools = ["/usr/bin/setfacl", "/usr/bin/getfacl"].every((tool) =>
   NodeFS.existsSync(tool),
 );
 
-const slot = "/var/lib/f10-vm/1000/slots/00042";
+const slot = "/home/user/.f10/vm/slots/00042";
 const files: VmFiles = {
   directory: slot,
   hibernation: `${slot}/hibernation`,

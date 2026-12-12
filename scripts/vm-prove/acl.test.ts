@@ -15,7 +15,7 @@ const VM = { uid: 1879100003, gids: [1879100003] };
 it("reads getfacl blocks by file, with numeric ids and without defaults counting for access", () => {
   const acls = parseGetfacl(
     [
-      "# file: /var/lib/f10-vm/1000/slots/00003",
+      "# file: /home/user/.f10/vm/slots/00003",
       "# owner: 1000",
       "# group: 1000",
       "user::rwx",
@@ -36,8 +36,8 @@ it("reads getfacl blocks by file, with numeric ids and without defaults counting
       "",
     ].join("\n"),
   );
-  assert.deepStrictEqual([...acls.keys()], ["/var/lib/f10-vm/1000/slots/00003", "/home/a b"]);
-  const slot = acls.get("/var/lib/f10-vm/1000/slots/00003");
+  assert.deepStrictEqual([...acls.keys()], ["/home/user/.f10/vm/slots/00003", "/home/a b"]);
+  const slot = acls.get("/home/user/.f10/vm/slots/00003");
   assert.strictEqual(slot === undefined ? "" : aclAccess(slot, VM), "--x");
   const home = acls.get("/home/a b");
   assert.strictEqual(home === undefined ? "" : aclAccess(home, VM), "---");

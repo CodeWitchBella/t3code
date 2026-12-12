@@ -43,7 +43,7 @@ Each was weighed before v1. Revisit one only when its reason no longer holds; op
   and hands each VM on its own drive, so it always matches the server and a new build needs no
   image rebuild. Its protocol carries process ids, so reattaching to a process after a restore can
   come later without a new transport.
-- **Firecracker's jailer.** It starts as root once per VM, so it needed a root-owned systemd
+- **Firecracker's jailer.** It starts as root once per VM, so it needs a root-owned systemd
   template, a polkit rule letting the user start exactly their own units, an SELinux module, a
   system-wide uid block, and copies of every boot file outside the T3 home. A setuid helper or a
   sudo rule to start it instead is custom root code or makes it sudo's child, out of the server's
