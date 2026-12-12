@@ -34,7 +34,6 @@ import { makeUserConfigDrives } from "./claudeUserConfig.ts";
 import * as FirecrackerVmRuntime from "./FirecrackerVmRuntime.ts";
 import { currentImageDirectory } from "./guestImage.ts";
 import { GUEST_AGENT_BUILD_PATH } from "./guestAgentDrive.ts";
-import { LegacyJailedStateRoot } from "./legacyJailer.ts";
 import { LAUNCHER, type LauncherProbe, VmLauncherHost } from "./launcher.ts";
 import { processIdentity, readRecord, RECORD_FILE, writeRecord } from "./processRecords.ts";
 import { formatSlot } from "./vmLayout.ts";
@@ -140,9 +139,6 @@ const launcherHostIn = (baseDir: string) => ({
   slotMap: NodePath.join(baseDir, "slot-map"),
 });
 
-/** Where a test's runtime looks for jailer leftovers, in place of `/var/lib/f10-vm`. */
-const legacyStateRoot = (baseDir: string) => NodePath.join(baseDir, "jail-legacy");
-
 const vmDirectories = new Map<string, string>();
 /**
  * A rootless VM's directory once it exists, at the level the host gave it: `threads/<thread>`
@@ -229,13 +225,8 @@ const buildRuntime = (input: {
       Layer.buildWithScope(
         FirecrackerVmRuntime.layer.pipe(
           Layer.provide(input.units ?? SystemdUnits.layer),
-          // Never the host's: its jailer leftovers or isolated slot map.
-          Layer.provide(
-            Layer.mergeAll(
-              Layer.succeed(LegacyJailedStateRoot, legacyStateRoot(input.baseDir)),
-              Layer.succeed(VmLauncherHost, launcherHostIn(input.baseDir)),
-            ),
-          ),
+          // Never the host's isolated slot map.
+          Layer.provide(Layer.succeed(VmLauncherHost, launcherHostIn(input.baseDir))),
           Layer.provide(
             Layer.succeed(VmRuntimeConfig, {
               baseDir: input.baseDir,
@@ -1432,125 +1423,6 @@ const fakeLauncher = (baseDir: string, probe: Partial<LauncherProbe> = {}) => {
   NodeFS.writeFileSync(file, `#!/bin/sh\ncat <<'EOF'\n${answer}\nEOF\n`, { mode: 0o755 });
   return file;
 };
-
-const LEGACY_REPOSITORY = { gitDirectory: "/repo/.git", branch: "main" };
-
-/**
- * What older F10 Code's jailer left for a thread under `/var/lib/f10-vm/<uid>`: a sparse disk over
- * a layer of the jailed store, and a snapshot. In slot 7 of its slot map, or from before slots.
- */
-const legacyJailedThread = (baseDir: string, threadId: ThreadId, place: "slot" | "threads") => {
-  const id = shortHash(`${NodePath.join(baseDir, "userdata")}\0${threadId}`);
-  const root = NodePath.join(legacyStateRoot(baseDir), String(uid));
-  const directory =
-    place === "slot"
-      ? NodePath.join(root, "slots", formatSlot(7))
-      : NodePath.join(root, "threads", id);
-  if (place === "slot") {
-    NodeFS.mkdirSync(NodePath.join(root, "slot-map"), { recursive: true });
-    NodeFS.writeFileSync(
-      NodePath.join(root, "slot-map", "slots.json"),
-      JSON.stringify({ version: 1, slots: { [id]: 7 } }),
-    );
-  }
-  const store = NodePath.join(root, "layers", shortHash(LEGACY_REPOSITORY.gitDirectory));
-  const layer = NodePath.join(store, "1765000000000-abcdef.sqfs");
-  NodeFS.mkdirSync(NodePath.join(directory, "hibernation"), { recursive: true });
-  NodeFS.mkdirSync(store, { recursive: true });
-  NodeFS.writeFileSync(layer, "layer", { mode: 0o444 });
-  NodeFS.linkSync(layer, NodePath.join(directory, "layer.sqfs"));
-  const disk = NodePath.join(directory, "data.ext4");
-  NodeFS.writeFileSync(disk, "disk", { mode: 0o644 });
-  NodeFS.truncateSync(disk, 256 * 1024 ** 2);
-  NodeFS.writeFileSync(NodePath.join(directory, "hibernation", "vmstate"), "state");
-  return { directory, disk, layer };
-};
-
-describe("FirecrackerVmRuntime jailer leftovers", () => {
-  it.live.runIf(isLinux && hasKvm)(
-    "copies a jailed VM's disk into its isolated slot on its next start, and never runs it contained",
-    () =>
-      Effect.gen(function* () {
-        const fs = yield* FileSystem.FileSystem;
-        const baseDir = yield* fs.makeTempDirectoryScoped({ prefix: "t3-vm-legacy-" });
-        fakeImages(baseDir);
-        fakeLauncher(baseDir, NO_SUBIDS);
-        const threadId = ThreadId.make("legacy-copy");
-        const legacy = legacyJailedThread(baseDir, threadId, "slot");
-        const user = fakeUnits([]);
-        const scope = yield* Effect.acquireRelease(Scope.make(), (scope) =>
-          Scope.close(scope, Exit.void),
-        );
-        const runtime = yield* buildRuntime({
-          baseDir,
-          scope,
-          units: user.layer,
-          repository: () => Effect.succeed(LEGACY_REPOSITORY),
-        });
-        const stateNow = runtime
-          .state(threadId)
-          .pipe(Stream.runHead, Effect.map(Option.getOrUndefined));
-        assert.deepEqual(yield* stateNow, { status: "stopped" });
-
-        const contained = bootFailure(yield* Effect.flip(runtime.ensure(threadId)));
-        assert.include(contained?.message, "This thread's VM runs isolated");
-        assert.isFalse(NodeFS.existsSync(NodePath.join(baseDir, "vm", "threads", threadId)));
-        assert.deepEqual(user.transients, []);
-
-        fakeLauncher(baseDir);
-        // The fake manager fails the unit start that would launch Firecracker.
-        const failed = yield* Effect.flip(runtime.ensure(threadId));
-        assert.equal(bootFailure(failed)?.stage, "start");
-        const slot = NodePath.join(baseDir, "vm", "slots", "00000");
-        const disk = NodeFS.statSync(NodePath.join(slot, "data.ext4"));
-        assert.equal(disk.size, 256 * 1024 ** 2);
-        assert.isBelow(disk.blocks * 512, 1024 ** 2);
-        assert.equal(disk.mode & 0o777, 0o600);
-        assert.isFalse(NodeFS.existsSync(NodePath.join(slot, "hibernation")));
-        // The layer is the T3 home store's now, and the old copy stays until uninstall-jailer.
-        const store = NodePath.join(baseDir, "vm", "layers");
-        const [layer] = NodeFS.readdirSync(store, { recursive: true, encoding: "utf8" }).filter(
-          (name) => name.endsWith(".sqfs"),
-        );
-        assert.equal(
-          NodeFS.statSync(NodePath.join(store, layer ?? "")).ino,
-          NodeFS.statSync(NodePath.join(slot, "layer.sqfs")).ino,
-        );
-        assert.isTrue(NodeFS.existsSync(legacy.disk));
-        assert.isTrue(NodeFS.existsSync(NodePath.join(legacy.directory, "hibernation", "vmstate")));
-        assert.equal(NodeFS.statSync(legacy.layer).nlink, 2);
-        const state = yield* stateNow;
-        assert.equal(state?.status, "stopped");
-        assert.equal(state?.isolation, "isolated");
-
-        // Copied once: the next start finds the slot's disk, not the old one.
-        const before = NodeFS.statSync(NodePath.join(slot, "data.ext4")).ino;
-        assert.equal(bootFailure(yield* Effect.flip(runtime.ensure(threadId)))?.stage, "start");
-        assert.equal(NodeFS.statSync(NodePath.join(slot, "data.ext4")).ino, before);
-      }).pipe(Effect.scoped, Effect.provide(NodeServices.layer)),
-  );
-
-  it.live.runIf(isLinux)("hides a jailed VM's disk on Delete VM, and leaves it in place", () =>
-    Effect.gen(function* () {
-      const fs = yield* FileSystem.FileSystem;
-      const baseDir = yield* fs.makeTempDirectoryScoped({ prefix: "t3-vm-legacy-" });
-      const threadId = ThreadId.make("legacy-delete");
-      const legacy = legacyJailedThread(baseDir, threadId, "threads");
-      const scope = yield* Effect.acquireRelease(Scope.make(), (scope) =>
-        Scope.close(scope, Exit.void),
-      );
-      const runtime = yield* buildRuntime({ baseDir, scope, units: fakeUnits([]).layer });
-      const stateNow = runtime
-        .state(threadId)
-        .pipe(Stream.runHead, Effect.map(Option.getOrUndefined));
-      assert.deepEqual(yield* stateNow, { status: "stopped" });
-
-      yield* runtime.delete(threadId);
-      assert.deepEqual(yield* stateNow, { status: "absent", deleted: true });
-      assert.isTrue(NodeFS.existsSync(legacy.disk));
-    }).pipe(Effect.scoped, Effect.provide(NodeServices.layer)),
-  );
-});
 
 /** A contained thread's directory with a disk over a layer, as a VM made before `isolated` left it. */
 const containedThread = (baseDir: string, threadId: ThreadId) => {

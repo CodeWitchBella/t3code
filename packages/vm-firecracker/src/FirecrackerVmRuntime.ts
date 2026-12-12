@@ -72,7 +72,6 @@ import {
   planHibernationRoom,
   type HibernationUsage,
 } from "./hibernationLimits.ts";
-import { findLegacyJailedVm, LegacyJailedStateRoot, legacyJailedRoot } from "./legacyJailer.ts";
 import {
   chooseIsolation,
   findLauncher,
@@ -207,7 +206,6 @@ class VmHostStepError extends Schema.TaggedError<VmHostStepError>()("VmHostStepE
   step: Schema.Literals([
     "launcher",
     "mkfs.ext4",
-    "cp",
     "repository",
     "socket-path",
     "runtime-directory",
@@ -465,9 +463,6 @@ const make = Effect.gen(function* () {
   };
   const homes = [userHome, isolatedHome];
   const homeAt = (level: VmIsolationLevel) => (level === "isolated" ? isolatedHome : userHome);
-  // Where older F10 Code's jailer left the user's VM disks; see `legacyJailed`.
-  const legacyRoot =
-    userId === undefined ? undefined : legacyJailedRoot(yield* LegacyJailedStateRoot, userId);
 
   // A dev server's guest files can change while it runs, so each probe names the folder anew.
   const imageDirectory = currentImageDirectory(config.baseDir).pipe(
@@ -664,28 +659,6 @@ const make = Effect.gen(function* () {
     return (yield* slotted(threadId, isolatedHome)) ?? pathsFor(threadId, userHome);
   });
 
-  /**
-   * The directory of a disk older F10 Code's jailer left for the thread, which its next start
-   * copies into its isolated slot (`copyFromJailed`). Only while the T3 home holds nothing of the
-   * thread's VM: once copied, or after Delete VM, the old disk counts for nothing and stays until
-   * `vm uninstall-jailer`. Moving a VM under the jailer removed its T3 home directory.
-   */
-  const legacyJailed = Effect.fnUntraced(function* (threadId: ThreadId) {
-    if (legacyRoot === undefined) return undefined;
-    const isolated = yield* slotted(threadId, isolatedHome);
-    if (
-      isolated !== undefined &&
-      ((yield* exists(isolated.dataDisk)) || (yield* exists(isolated.deleted)))
-    ) {
-      return undefined;
-    }
-    if (yield* exists(pathsFor(threadId, userHome).directory)) return undefined;
-    const found = yield* findLegacyJailedVm(legacyRoot, vmId(threadId), IN_DIRECTORY.dataDisk).pipe(
-      provideHost,
-    );
-    return Option.getOrUndefined(found);
-  });
-
   const deriveState = Effect.fnUntraced(function* (threadId: ThreadId): Effect.fn.Return<VmState> {
     const entry = threads.get(threadId);
     if (entry?.transition !== undefined) {
@@ -700,9 +673,6 @@ const make = Effect.gen(function* () {
     const paths = yield* locate(threadId);
     const hasDisk = yield* exists(paths.dataDisk);
     const failure = entry?.failure === undefined ? {} : { failure: entry.failure };
-    if (!hasDisk && (yield* legacyJailed(threadId)) !== undefined) {
-      return { status: "stopped", ...failure };
-    }
     const hibernated = hasDisk && (yield* exists(paths.snapshot.state));
     const deleted = !hasDisk && (yield* exists(paths.deleted));
     return {
@@ -722,7 +692,7 @@ const make = Effect.gen(function* () {
   };
 
   const runTool = Effect.fn("VmRuntime.runTool")(function* (
-    step: "mkfs.ext4" | "cp",
+    step: "mkfs.ext4",
     command: string,
     args: ReadonlyArray<string>,
   ) {
@@ -1497,50 +1467,6 @@ const make = Effect.gen(function* () {
   });
 
   /**
-   * A disk older F10 Code's jailer left (`legacyJailed`) is copied into the thread's isolated slot
-   * on its next start, cloned where the file system allows: its layer and setup image are adopted
-   * by the T3 home's store, whose link count then guards them. Its snapshot stays behind, so it
-   * cold-boots, and so does the old copy, which `vm uninstall-jailer` removes.
-   */
-  const copyFromJailed = Effect.fnUntraced(function* (
-    threadId: ThreadId,
-    from: string,
-    to: ThreadPaths,
-  ) {
-    const repository = yield* repositoryFor(threadId);
-    if (repository === undefined || legacyRoot === undefined) {
-      return yield* new VmHostStepError({ step: "repository" });
-    }
-    const setup = path.join(from, IN_DIRECTORY.setup);
-    yield* to.home.layers.adopt({
-      repository,
-      source: path.join(from, IN_DIRECTORY.layer),
-      target: to.layer,
-      sourceSetup: (yield* exists(setup))
-        ? {
-            file: setup,
-            store: path.join(legacyRoot, "layers", shortHash(repository.gitDirectory)),
-          }
-        : undefined,
-      setupTarget: to.setup,
-    });
-    // The disk after its layer link, which must outlive it.
-    const pending = `${to.dataDisk}.pending`;
-    yield* fs.remove(pending, { force: true });
-    // Large and mostly holes: a clone, or else a copy that skips them.
-    yield* runTool("cp", "cp", [
-      "--reflink=auto",
-      "--sparse=always",
-      "--",
-      path.join(from, IN_DIRECTORY.dataDisk),
-      pending,
-    ]);
-    yield* fs.chmod(pending, 0o600);
-    yield* fs.rename(pending, to.dataDisk);
-    yield* Effect.logInfo("Copied a jailed VM's disk into its isolated slot", { threadId });
-  });
-
-  /**
    * A contained VM going isolated moves into its slot by rename, on the same file system. Its
    * inodes and mtimes, which its snapshot's inputs record, stay, and so does its layer's link
    * count. Its record named a unit that no longer runs.
@@ -1584,9 +1510,8 @@ const make = Effect.gen(function* () {
       return yield* new VmBootError({ threadId, stage: "start", detail: refusal(status) });
     }
     const located = yield* locate(threadId);
-    const weaker = (yield* exists(located.dataDisk))
-      ? LEVEL_RANK[located.home.level] < LEVEL_RANK[home.level]
-      : home.level !== "isolated" && (yield* legacyJailed(threadId)) !== undefined;
+    const weaker =
+      (yield* exists(located.dataDisk)) && LEVEL_RANK[located.home.level] < LEVEL_RANK[home.level];
     if (weaker) {
       return yield* new VmBootError({
         threadId,
@@ -1956,8 +1881,6 @@ const make = Effect.gen(function* () {
         Effect.mapError((error) => (error._tag === "VmInUseError" ? error : fail("start")(error))),
       );
     yield* settle(paths);
-    // Before the move below, which removes the contained directory it looks for.
-    const jailed = home.level === "isolated" ? yield* legacyJailed(threadId) : undefined;
     // Isolated, the slot's directory exists only once it was placed, so a move into it comes after.
     yield* ensureDirectory(paths, slotUid).pipe(Effect.mapError(fail("disk")));
     const contained = pathsFor(threadId, userHome);
@@ -1967,9 +1890,6 @@ const make = Effect.gen(function* () {
         Effect.andThen(fs.remove(contained.directory, { recursive: true, force: true })),
         Effect.mapError(fail("disk")),
       );
-    }
-    if (jailed !== undefined && !(yield* exists(paths.dataDisk))) {
-      yield* copyFromJailed(threadId, jailed, paths).pipe(Effect.mapError(fail("disk")));
     }
     const createdDisk = !(yield* fs.exists(paths.dataDisk).pipe(Effect.mapError(fail("disk"))));
     const hasSetup = yield* exists(paths.setup);
@@ -2922,8 +2842,7 @@ const make = Effect.gen(function* () {
         yield* losePersistent(entry);
         const forget = options?.forget === true;
         const deleteError = (cause: unknown) => new VmDeleteError({ threadId, cause });
-        // A disk the jailer left stays until `vm uninstall-jailer`; the marker below hides it.
-        let existed = !forget && (yield* legacyJailed(threadId)) !== undefined;
+        let existed = false;
         // Its contained directory and its slot's; both may exist mid-move.
         const places = [pathsFor(threadId, userHome)];
         const slot = yield* isolatedSlots.lookup(vmId(threadId)).pipe(Effect.mapError(deleteError));

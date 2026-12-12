@@ -34,8 +34,7 @@ other approaches, and the open work, are in [`vm-fork/`](../../vm-fork/README.md
   install falls back to the image folder's copy, which the restricted host then refuses. Landlock is
   required: without it the launcher refuses, and so does the level choice. Its exit codes 64 to 72
   (`main.rs`) become boot errors that say which step failed.
-- **No Node code runs as root: root setup is a printed script.** `vm install-launcher` (and
-  `vm uninstall-jailer`, which removes what older F10 Code's jailer setup installed) runs as the
+- **No Node code runs as root: root setup is a printed script.** `vm install-launcher` runs as the
   user and prints a POSIX sh script for `sudo sh`, which parses whole before it runs (one brace
   group: the script is the shell's stdin). Whatever prints the script decides what root runs: from
   an install the user can write, only reading it protects them.
@@ -152,17 +151,6 @@ both levels share one launch path, and snapshots record the same paths in each.
 A disk only moves up a level, on its next start: contained to isolated is a rename into the slot
 (`moveIntoSlot`), on one file system, keeping the inodes and mtimes a snapshot's inputs record, so a
 hibernated VM still restores.
-
-Older F10 Code could also run a VM under Firecracker's jailer, with its disk in
-`/var/lib/f10-vm/<uid>` (`slots/<slot>`, or `threads/<vm id>` from before slots). The runtime finds
-such a disk by that path layout alone ([`legacyJailer.ts`](../../packages/vm-firecracker/src/legacyJailer.ts)),
-and only while the T3 home holds nothing of the thread's VM: moving a VM under the jailer removed
-its T3 home directory, and Delete VM leaves its `deleted` marker there. Its next isolated start
-copies the disk into the slot (`copyFromJailed`, cloned where the file system allows) and has the
-T3 home's layer store adopt its layer; the snapshot stays behind, so it cold-boots. It never runs
-contained. The old copy stays until `vm uninstall-jailer`
-([`legacyJailerScript.ts`](../../packages/vm-firecracker/src/legacyJailerScript.ts)) removes the
-setup, which refuses while disks remain unless told `--yes` or `--keep-data`.
 
 ## Wire shape
 
