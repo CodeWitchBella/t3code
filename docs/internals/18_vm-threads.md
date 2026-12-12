@@ -54,9 +54,10 @@ other approaches, and the open work, are in [`vm-fork/`](../../vm-fork/README.md
   jailer's `mknod` then fails), and its system call filter covers
   Firecracker until Firecracker installs its own, after the VM is built: booting and restoring a
   snapshot (whose `vmstate` the VM's own uid can write) run under that filter alone. Rootless, the
-  launcher installs the same allowlist, less the jailer's mount calls, just before it execs
-  Firecracker. The bounding set and device policy live in the jailed unit only, since a user unit
-  can't open `/dev/kvm` under a device policy. Never add `PrivateDevices=`, which hides
+  launcher installs the same allowlist, less the jailer's mount calls and `@keyring` (contained,
+  Firecracker runs as the user, whose keyrings it would reach), just before it execs Firecracker.
+  The bounding set and device policy live in the jailed unit only, since a user unit can't open
+  `/dev/kvm` under a device policy. Never add `PrivateDevices=`, which hides
   `/dev/kvm` from the jailer.
 - **The polkit rule is narrow and fails closed.** The user starts, stops and cleans exactly their
   own `f10-vm-<uid>@<5 digits>` units, and a bus-policy drop-in lets `CleanUnit` reach polkit at all.

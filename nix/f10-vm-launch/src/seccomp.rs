@@ -1,14 +1,15 @@
 //! The system call filter Firecracker starts under, before it installs its own: an allowlist,
 //! anything else failing with EPERM, as the jailed unit's `SystemCallFilter=` gives it there
 //! (packages/vm-firecracker/src/jailer.ts) less `mount umount2 pivot_root`, which only the jailer
-//! uses. Firecracker builds a VM and deserializes a snapshot's `vmstate`, which the VM's own uid
-//! can write, before its own filter applies.
+//! uses, and `@keyring`, which Firecracker never needs and which, contained, reaches the user's own
+//! keyrings. Firecracker builds a VM and deserializes a snapshot's `vmstate`, which the VM's own
+//! uid can write, before its own filter applies.
 
 #[cfg(not(target_arch = "x86_64"))]
 compile_error!("the allowlist holds x86_64 system call numbers");
 
-/// systemd 262's `@system-service`, expanded (`systemd-analyze syscall-filter @system-service`),
-/// with `mincore`, which Firecracker's own filter allows; x86_64 numbers, names for reading. Those
+/// systemd 262's `@system-service` minus `@keyring`, expanded (`systemd-analyze syscall-filter`),
+/// plus `mincore`, which Firecracker's own filter allows; x86_64 numbers, names for reading. Those
 /// systemd lists that x86_64 lacks are left out. A static list: a host's systemd never changes it.
 const ALLOWED: &[(u32, &str)] = &[
     (0, "read"),
@@ -221,9 +222,6 @@ const ALLOWED: &[(u32, &str)] = &[
     (244, "mq_notify"),
     (245, "mq_getsetattr"),
     (247, "waitid"),
-    (248, "add_key"),
-    (249, "request_key"),
-    (250, "keyctl"),
     (251, "ioprio_set"),
     (252, "ioprio_get"),
     (253, "inotify_init"),
@@ -423,10 +421,14 @@ mod tests {
             "kexec_load",
             "init_module",
             "perf_event_open",
+            "add_key",
+            "keyctl",
+            "request_key",
         ] {
             assert!(!has(denied), "{denied}");
         }
         assert_eq!(libc::SYS_bpf, 321);
+        assert_eq!(libc::SYS_keyctl, 250);
         for (number, name) in [
             (0, "read"),
             (59, "execve"),
@@ -440,8 +442,7 @@ mod tests {
     }
 
     /// In a child, so the filter stays out of the test runner.
-    #[test]
-    fn denies_what_it_does_not_list_with_eperm() {
+    fn denies_with_eperm(call: impl Fn() -> libc::c_long) {
         let program = program();
         match unsafe { libc::fork() } {
             -1 => panic!("fork: {}", std::io::Error::last_os_error()),
@@ -449,10 +450,10 @@ mod tests {
                 let outcome = (|| {
                     crate::sys::prctl(libc::PR_SET_NO_NEW_PRIVS, 1).ok()?;
                     apply(&program).ok()?;
-                    let bpf = unsafe { libc::syscall(libc::SYS_bpf, 0, 0, 0) };
+                    let denied = call();
                     let errno = std::io::Error::last_os_error().raw_os_error();
                     let allowed = unsafe { libc::syscall(libc::SYS_getppid) };
-                    (bpf == -1 && errno == Some(libc::EPERM) && allowed > 0).then_some(())
+                    (denied == -1 && errno == Some(libc::EPERM) && allowed > 0).then_some(())
                 })();
                 unsafe { libc::_exit(if outcome.is_some() { 0 } else { 1 }) };
             }
@@ -462,5 +463,25 @@ mod tests {
                 assert!(libc::WIFEXITED(status) && libc::WEXITSTATUS(status) == 0);
             }
         }
+    }
+
+    #[test]
+    fn denies_what_it_does_not_list_with_eperm() {
+        denies_with_eperm(|| unsafe { libc::syscall(libc::SYS_bpf, 0, 0, 0) });
+    }
+
+    /// Contained, Firecracker runs as the user, whose keyring `_uid.<uid>` this would reach.
+    #[test]
+    fn denies_the_user_keyring_with_eperm() {
+        const KEYCTL_GET_KEYRING_ID: libc::c_long = 0;
+        const KEY_SPEC_USER_KEYRING: libc::c_long = -4;
+        denies_with_eperm(|| unsafe {
+            libc::syscall(
+                libc::SYS_keyctl,
+                KEYCTL_GET_KEYRING_ID,
+                KEY_SPEC_USER_KEYRING,
+                0,
+            )
+        });
     }
 }
