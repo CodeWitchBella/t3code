@@ -30,7 +30,7 @@
 //!       Internal, the last step of `isolated` inside the jail: Firecracker is descriptor 3.
 //!
 //! Firecracker runs with `--api-sock work/run/api.sock --log-path work/firecracker.log`
-//! (`firecrackerArguments` in packages/vm-firecracker/src/jailer.ts) and an empty environment;
+//! and an empty environment;
 //! stdout and stderr are its own. `--writable-setup` lets a setup build write `setup.img`.
 //!
 //! The launcher may be root's with an AppArmor profile granting it user namespaces (Ubuntu), so

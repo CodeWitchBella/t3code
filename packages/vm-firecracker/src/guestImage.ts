@@ -65,7 +65,7 @@ export const PINNED_FILES = {
    */
   "f10-vm-launch": mirrored(
     { nix: "f10-vm-launch" },
-    { sha256: "50b82c47d7f4edc70ac54869320f9064392c9cd90ce1c799a9b759e9c084f104", mode: 0o755 },
+    { sha256: "9b81bc0b898be6ee807144261f580e68c84a39f237a94ccfddea320d68b5122e", mode: 0o755 },
   ),
   /** Static bubblewrap, which jails a rootless VM's Firecracker. */
   bwrap: mirrored(

@@ -1,8 +1,6 @@
 //! The system call filter Firecracker starts under, before it installs its own: an allowlist,
-//! anything else failing with EPERM, as the jailed unit's `SystemCallFilter=` gives it there
-//! (packages/vm-firecracker/src/jailer.ts) less `mount umount2 pivot_root`, which only the jailer
-//! uses, and `@keyring`, which Firecracker never needs and which, contained, reaches the user's own
-//! keyrings. Firecracker builds a VM and deserializes a snapshot's `vmstate`, which the VM's own
+//! anything else failing with EPERM: systemd's `@system-service` plus `mincore`, less `@keyring`,
+//! which Firecracker never needs and which, contained, reaches the user's own keyrings. Firecracker builds a VM and deserializes a snapshot's `vmstate`, which the VM's own
 //! uid can write, before its own filter applies.
 
 #[cfg(not(target_arch = "x86_64"))]
