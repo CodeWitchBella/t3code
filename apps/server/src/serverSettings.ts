@@ -614,14 +614,6 @@ function readInstanceBinaryPaths(file: unknown): unknown {
   return { ...file, providerInstances };
 }
 
-/** `vm.vmRequireJailer`, from when VMs could run jailed, is `vm.vmRequireIsolation` now. */
-function readVmRequireIsolation(file: unknown): unknown {
-  if (!Predicate.isObject(file) || !Predicate.isObject(file.vm)) return file;
-  const { vmRequireJailer, ...vm } = file.vm;
-  if (typeof vmRequireJailer !== "boolean") return file;
-  return { ...file, vm: { vmRequireIsolation: vmRequireJailer, ...vm } };
-}
-
 /**
  * A settings file as the server reads it: its settings, or the defaults when the file or its
  * legacy fields are rejected, with the cause. Pure, so the CLI reads files as the server does.
@@ -634,9 +626,7 @@ function decodeSettingsFile(
   const decoded = Exit.isFailure(parsed)
     ? parsed
     : decodePersistedServerSettingsExit(
-        managed.withDefaults(
-          readVmRequireIsolation(readInstanceBinaryPaths(readMcpServerSnippets(parsed.value))),
-        ),
+        managed.withDefaults(readInstanceBinaryPaths(readMcpServerSnippets(parsed.value))),
       );
   const legacy = decodeLegacyProviderSettingsJsonExit(raw);
   const failure = Exit.isFailure(decoded)
