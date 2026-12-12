@@ -129,26 +129,22 @@ revocation and ceilings hold, not what a full-scope session can do once issued.
   the setting and the value still applies, or when the value leaks (see 6).
   Choosing a host does not make it trusted: what a configured endpoint can do
   to the server or its clients stays in scope.
-- VM threads are partial hardening, at the strongest of three levels the host
-  allows. **Jailed**, once `vm install-jailer` set the host up, Firecracker
-  runs under its jailer as an unprivileged uid of the VM's own, in a chroot
-  holding only the thread's own folder and an empty network namespace.
-  **Isolated**, with no root setup, `f10-vm-launch` runs it in a bubblewrap
+- VM threads are partial hardening, at the stronger of two levels the host
+  allows. **Isolated**, `f10-vm-launch` runs Firecracker in a bubblewrap
   jail as one of the user's subordinate uids, one per VM, with no groups or
-  capabilities, under Landlock and in an empty network namespace. Either way
-  a Firecracker or KVM flaw that escapes the VM lands as that uid, with no
+  capabilities, under Landlock and in an empty network namespace, so a
+  Firecracker or KVM flaw that escapes the VM lands as that uid, with no
   access to the user's files or other VMs. **Contained**, it runs as the
   server's OS user (an empty network namespace and a read-only file system
-  except the thread's folder, but no chroot), and an escape lands as that
+  except the thread's folder, but no jail), and an escape lands as that
   user. Report Firecracker and KVM flaws upstream. It is a finding here when
-  an escaped jailed or isolated VM reaches past its jail, network namespace
-  or uid (the user's files, the user's session bus, another VM's) through
-  something T3 Code set up, when the jailer setup lets the user's processes
-  change what runs as root, when a root-installed `f10-vm-launch` gives its
+  an escaped isolated VM reaches past its jail, network namespace or uid
+  (the user's files, the user's session bus, another VM's) through
+  something T3 Code set up, when a root-installed `f10-vm-launch` gives its
   caller more than ptrace of a launcher they started already does, or when a
-  VM starts below the strongest level while
-  `vmRequireJailer` is on, or below a level its disk already ran at. `vm install-jailer` runs
-  as the user and prints a shell script that the user runs as root with
+  VM runs contained while `vmRequireIsolation` is on, or below a level its
+  disk already ran at. `vm install-launcher` and `vm uninstall-jailer` run
+  as the user and print a shell script that the user runs as root with
   `sudo sh`: whatever prints it decides what root runs, so a script printed
   by an install the user can write (a checkout, a user-owned `node`) is only
   as trustworthy as the user's processes. The user guide says to read it or
@@ -206,7 +202,7 @@ revocation and ceilings hold, not what a full-scope session can do once issued.
 - Managed policy: [`apps/server/src/policy`](apps/server/src/policy)
 - T3 Connect: [`cloud/CloudLink.ts`](apps/server/src/cloud/CloudLink.ts), [`EnvironmentConnector.ts`](infra/relay/src/environments/EnvironmentConnector.ts)
 - Desktop preview isolation: [`preview/WebviewPreferences.ts`](apps/desktop/src/preview/WebviewPreferences.ts)
-- VM threads: [`VmProxy.ts`](packages/vm-firecracker/src/VmProxy.ts), [`gitRoute.ts`](packages/vm-firecracker/src/gitRoute.ts), what of the user's Claude config crosses in [`claudeUserConfig.ts`](packages/vm-firecracker/src/claudeUserConfig.ts), [`vm/VmNetworkProxy.ts`](apps/server/src/vm/VmNetworkProxy.ts), the user MCP servers it runs for them in [`vm/VmUserMcp.ts`](apps/server/src/vm/VmUserMcp.ts), `VM_THREAD_TOOLS` in [`mcp/McpInvocationContext.ts`](apps/server/src/mcp/McpInvocationContext.ts), the jailer setup in [`jailer.ts`](packages/vm-firecracker/src/jailer.ts) and the scripts that install it in [`jailerScript.ts`](packages/vm-firecracker/src/jailerScript.ts)
+- VM threads: [`VmProxy.ts`](packages/vm-firecracker/src/VmProxy.ts), [`gitRoute.ts`](packages/vm-firecracker/src/gitRoute.ts), what of the user's Claude config crosses in [`claudeUserConfig.ts`](packages/vm-firecracker/src/claudeUserConfig.ts), [`vm/VmNetworkProxy.ts`](apps/server/src/vm/VmNetworkProxy.ts), the user MCP servers it runs for them in [`vm/VmUserMcp.ts`](apps/server/src/vm/VmUserMcp.ts), `VM_THREAD_TOOLS` in [`mcp/McpInvocationContext.ts`](apps/server/src/mcp/McpInvocationContext.ts), the root scripts in [`launcherScript.ts`](packages/vm-firecracker/src/launcherScript.ts) and [`legacyJailerScript.ts`](packages/vm-firecracker/src/legacyJailerScript.ts)
 
 ## How to audit and triage
 

@@ -14,10 +14,9 @@ VM threads use [Firecracker](https://firecracker-microvm.github.io/), need a Lin
 
 ## What a VM thread doesn't isolate
 
-- **A flaw in Firecracker or KVM**: code that gets out of the VM lands in the Firecracker process on the host. How much it reaches there depends on the VM's isolation level, the strongest your host allows, shown under **Availability** in the VM isolation settings and in the VM badge's tooltip:
-  - **Jailed**, once the [jailer](#the-jailer) is installed: Firecracker runs as a user ID of that VM's own, not as you, in a folder holding only that VM's own files, with no network at all, and with Firecracker's seccomp filters. Your files, your network, your local services and other VMs are out of sight, and that user ID can't open your files or other VMs' even if it gets out of the folder. Like any user on the host, it can still read files everyone may read.
-  - **Isolated**, with no setup as root: the same, except that the user ID is one of your subordinate user IDs (`/etc/subuid`), one per VM. Your home folder, your session's services and other VMs are out of reach.
-  - **Contained**, where neither works: Firecracker runs as your user with no network. It can read your files but write only that VM's own folder. Code that also gets past its seccomp filters has the rest of your user's access.
+- **A flaw in Firecracker or KVM**: code that gets out of the VM lands in the Firecracker process on the host. How much it reaches there depends on the VM's isolation level, the stronger your host allows, shown under **Availability** in the VM isolation settings and in the VM badge's tooltip:
+  - **Isolated**: Firecracker runs as a user ID of that VM's own, one of your subordinate user IDs (`/etc/subuid`), not as you, in a folder holding only that VM's own files, with no network at all, and with Firecracker's seccomp filters. Your home folder, your session's services and other VMs are out of reach. Like any user on the host, it can still read files everyone may read.
+  - **Contained**, where the host can't isolate VMs: Firecracker runs as your user with no network. It can read your files but write only that VM's own folder. Code that also gets past its seccomp filters has the rest of your user's access.
 
   Either way, don't use a VM thread in place of a separate machine or user account.
 
@@ -30,10 +29,10 @@ VM threads use [Firecracker](https://firecracker-microvm.github.io/), need a Lin
 
 - A T3 Code server on x86-64 Linux. The VM runs where the server runs; any client can use it, locally or remotely.
 - In the [Flatpak](./flatpak.md), the app's access to run programs on the host (`org.freedesktop.Flatpak`, on unless you removed it): its server runs VMs from the host, never from inside the sandbox.
-- KVM: the server's user must be able to read and write `/dev/kvm`. On most distributions, add yourself to the `kvm` group (`sudo usermod -aG kvm "$USER"`), log out and back in, and restart the server. VM threads need no root access otherwise; installing the [jailer](#the-jailer) takes `sudo` once.
+- KVM: the server's user must be able to read and write `/dev/kvm`. On most distributions, add yourself to the `kvm` group (`sudo usermod -aG kvm "$USER"`), log out and back in, and restart the server. VM threads need no root access otherwise, except once on [Ubuntu](#isolated-vms-on-ubuntu).
 - For the isolated level: user namespaces, Landlock, and 65,536 subordinate user and group IDs for your user in `/etc/subuid` and `/etc/subgid`. Fedora gives each new user these. If yours has none, **Availability** shows a `sudo usermod --add-subuids … --add-subgids …` command that adds a free range. Without them, VMs run contained where systemd can sandbox a user service and the kernel is Linux 7.1 or later (Landlock ABI 9), and otherwise don't start, with **Availability** saying why. Ubuntu needs a one-time root step first; see [Isolated VMs on Ubuntu](#isolated-vms-on-ubuntu).
-- A systemd user manager: each VM runs as a systemd user service of the server's user (or, [jailed](#the-jailer), a system service), started through F10 Code's VM launcher, `f10-vm-launch`. Desktop sessions have one. On a headless server, run `sudo loginctl enable-linger "$(id -un)"` so it starts at boot and outlives your SSH sessions.
-- `git` and `mksquashfs` (squashfs-tools) on the server's `PATH`, and `mkfs.ext4` (e2fsprogs) on the `PATH` or in `/usr/sbin` or `/sbin`. With the [jailer](#the-jailer), also `setfacl` (the `acl` package).
+- A systemd user manager: each VM runs as a systemd user service of the server's user, started through F10 Code's VM launcher, `f10-vm-launch`. Desktop sessions have one. On a headless server, run `sudo loginctl enable-linger "$(id -un)"` so it starts at boot and outlives your SSH sessions.
+- `git` and `mksquashfs` (squashfs-tools) on the server's `PATH`, and `mkfs.ext4` (e2fsprogs) on the `PATH` or in `/usr/sbin` or `/sbin`. For the isolated level, also `setfacl` (the `acl` package).
 - A Git project. Folders without Git and threads without a project can't start VM threads. In a [multi-repo project](./multi-repo-projects.md), the VM gets only the project folder's own repository.
 - A Claude instance signed in with a Claude subscription or an Anthropic API key. Instances that use a custom `ANTHROPIC_BASE_URL` or router, Bedrock, Vertex, or an `apiKeyHelper` can't run VM threads.
 
@@ -77,32 +76,15 @@ apt-get install -y build-essential python3-dev
 
 Only the project folder's branch decides the setup, so an agent's change to `.f10/vm-setup.sh` on its own branch has no effect until it reaches that branch. A VM thread working on the project folder's own branch can push there, so treat its changes to the script like any other code you run.
 
-## The jailer
+## Removing the jailer
 
-Firecracker's jailer locks each VM's Firecracker process into a folder of its own with no network (see [What a VM thread doesn't isolate](#what-a-vm-thread-doesnt-isolate)). It needs a one-time setup as root for your user, on the server's host. Run this as your user, not with `sudo` in front:
-
-```sh
-f10 vm install-jailer | sudo sh
-```
-
-`f10 vm install-jailer` runs as you and only prints a shell script; `sudo sh` runs that script as root. F10 Code's own code never runs as root. To read the script first, save it, then run the saved copy:
+Older versions of F10 Code could run VMs under Firecracker's jailer, set up as root with `f10 vm install-jailer`. F10 Code no longer uses it: VMs run isolated or contained instead. If you installed it, first start each VM thread that ran jailed once, by sending it a message or opening its terminal: its VM then moves to `vm/slots` with its disk (a hibernated one starts fresh instead of resuming). A jailed VM only moves to the isolated level, so on a host that can't isolate VMs it doesn't start until the host can. Then remove the setup, as your user:
 
 ```sh
-f10 vm install-jailer > install-jailer.sh
-less install-jailer.sh
-sudo sh install-jailer.sh
+f10 vm uninstall-jailer | sudo sh -s -- --yes
 ```
 
-**Settings → VM threads → Require the jailer** shows the exact command for your server, with a copy button. For a server run from a checkout, it's the `node` form, such as `node apps/server/src/bin.ts vm install-jailer | sudo sh` from the checkout.
-
-The script has your user name, uid and group, the URLs and checksums of Firecracker and its jailer, and every file it writes other than the two binaries spelled out in it. It downloads Firecracker and its jailer itself with `curl`, checks them against those checksums, installs them in `/usr/libexec/f10-vm`, and adds a systemd service template, a polkit rule that lets only your user start and stop your VMs, and a D-Bus policy file. It reserves a block of 100,000 user IDs for your VMs, one per VM thread, and records it in `/etc/subuid` and `/etc/subgid` as `f10-vm-<your user name>`, so nothing else on the host hands out those IDs. The setup is per user: each other user who wants jailed VMs runs the command themselves and gets their own block. On a host with SELinux on, such as Fedora, it also loads a small SELinux policy module, `f10-vm`, which lets polkit check that the service template is there, and gives `/var/lib/f10-vm` an SELinux label of its own so systemd can remove a deleted thread's folder. It prints what it wrote. Run the command again whenever the setting says the setup is out of date, which happens after an F10 Code update that changes the setup, Firecracker or its jailer: until then, VMs don't start (or, with **Require the jailer** off, start without the jailer).
-
-Whatever prints the script decides what root runs. If your user can change the install that prints it (a checkout, or an install in your home folder), anything running as your user could change the script too. Read the script before you run it, or print it from an install only root can change, such as the packaged desktop app or a system-wide `f10`.
-
-- Once it's installed, every VM runs jailed from its next start, and the VM badge's tooltip in the thread header says so. A VM made before moves to `/var/lib/f10-vm/<uid>` on its next start, with its disk; a hibernated one starts fresh instead of resuming. A contained VM likewise moves to `vm/slots` when it first runs isolated.
-- **Require the jailer** turns on by itself the first time the server sees the setup. While it's on, a VM never starts without the jailer: if the setup is missing or out of date, starting fails and shows the install command. Turning it off asks for confirmation; VMs then run at the strongest level left whenever the setup isn't working. A VM never runs below a level it has already run at: one that moved to `/var/lib/f10-vm` never starts without the jailer, and one that ran isolated never runs contained.
-- The install also saves the script that removes it, `/var/lib/f10-vm/<uid>/uninstall`, so it always matches what was installed; `f10 vm uninstall-jailer` shows the command. `sudo sh /var/lib/f10-vm/<uid>/uninstall` removes the setup and releases the reserved user IDs, and refuses while a jailed VM runs or while any jailed VM has a disk: add `--yes` to delete those disks, or `--keep-data` to keep them. VMs don't move back: with their disks deleted, those threads get a fresh VM from the thread's branch; with them kept, their VMs can't start until you install the jailer again, and the uninstall script stays beside them to delete them later with `--yes`.
-- Jailed VMs are systemd system services (`f10-vm-<uid>@<number>.service`, where the number is the VM's slot and the end of its user ID), so `journalctl -u 'f10-vm-*'` shows what systemd saw, which may need `sudo`.
+It removes everything the jailer setup installed: the systemd service template, the polkit rule, the D-Bus policy file, the SELinux module, Firecracker and its jailer in `/usr/libexec/f10-vm`, the user IDs reserved for your VMs in `/etc/subuid` and `/etc/subgid`, and the old VM disks in `/var/lib/f10-vm`. `--yes` deletes those disks; with `--keep-data` instead, they stay in `/var/lib/f10-vm/<uid>` and the rest goes. With neither, it refuses while any are left. It leaves the [Ubuntu launcher setup](#isolated-vms-on-ubuntu) alone. Each user who installed the jailer runs it themselves.
 
 ## Isolated VMs on Ubuntu
 
@@ -112,9 +94,11 @@ Ubuntu restricts user namespaces with AppArmor, doesn't install `newuidmap` and 
 f10 vm install-launcher | sudo sh
 ```
 
-As with the jailer, `f10 vm install-launcher` only prints a script for `sudo sh` to run; save it and read it first if you like. It installs the pinned launcher as `/usr/libexec/f10-vm/f10-vm-launch`, an AppArmor profile that lets that launcher make user namespaces, a udev rule that opens `/dev/kvm` to every user (as Fedora does, so each VM's own user ID can use it), and the `uidmap` and `acl` packages if they're missing. Run it again after an F10 Code update that changes the launcher. `f10 vm uninstall-launcher | sudo sh` removes it all but the packages.
+`f10 vm install-launcher` runs as you and only prints a shell script; `sudo sh` runs that script as root, and F10 Code's own code never runs as root. To read it first, save it (`f10 vm install-launcher > install-launcher.sh`), read it, then run `sudo sh install-launcher.sh`. For a server run from a checkout, it's the `node` form, such as `node apps/server/src/bin.ts vm install-launcher | sudo sh` from the checkout. It installs the pinned launcher as `/usr/libexec/f10-vm/f10-vm-launch`, an AppArmor profile that lets that launcher make user namespaces, a udev rule that opens `/dev/kvm` to every user (as Fedora does, so each VM's own user ID can use it), and the `uidmap` and `acl` packages if they're missing. Run it again after an F10 Code update that changes the launcher. `f10 vm uninstall-launcher | sudo sh` removes it all but the packages.
 
-The AppArmor profile lifts Ubuntu's user namespace restriction for more than VMs: any process of a user who starts the launcher can attach to it or join a user namespace it made, and so hold capabilities inside a user namespace. That's what every process can already do on Fedora and most other distributions. Its `/dev/kvm` rule likewise lets every account on the host use KVM, as Fedora does by default: each VM's own user ID has no groups, so the `kvm` group can't grant it. If you rely on Ubuntu's restriction or on the `kvm` group, use the [jailer](#the-jailer) instead.
+The AppArmor profile lifts Ubuntu's user namespace restriction for more than VMs: any process of a user who starts the launcher can attach to it or join a user namespace it made, and so hold capabilities inside a user namespace. That's what every process can already do on Fedora and most other distributions. Its `/dev/kvm` rule likewise lets every account on the host use KVM, as Fedora does by default: each VM's own user ID has no groups, so the `kvm` group can't grant it. If you rely on Ubuntu's restriction or on the `kvm` group, don't install it: VM threads then can't run on that host.
+
+Whatever prints a script decides what root runs. If your user can change the install that prints it (a checkout, or an install in your home folder), anything running as your user could change the script too. Read the script before you run it, or print it from an install only root can change, such as the packaged desktop app or a system-wide `f10`.
 
 ## Start a VM thread
 
@@ -245,7 +229,7 @@ The mobile app has no VM controls yet. Turn on **VM threads only** or **Worktree
 
 **Settings → VM threads** applies to one environment or all of them, and changing it needs provider management permission:
 
-- **Require the jailer**: see [The jailer](#the-jailer).
+- **Require isolation**: VMs never run contained. It turns on by itself the first time the server sees VMs can run isolated; while it's on and they can't, starting a VM fails and **Availability** shows the fix. Turning it off asks for confirmation. Either way, a VM that ran isolated never runs contained.
 - **VM threads only** and **Worktree means VM**: see [Start a VM thread](#start-a-vm-thread).
 - **Your Claude config in VMs** (on by default): see [Your Claude config](#your-claude-config).
 - **MCP servers in VMs** (all off by default): see [MCP servers](#mcp-servers).
@@ -253,8 +237,8 @@ The mobile app has no VM controls yet. Turn on **VM threads only** or **Worktree
 - **Disk size** (default 20 GiB): for new VM disks. A disk takes up only the space the VM has written, and existing VMs keep their size until you delete them.
 - **Idle timeout** (default 2 minutes).
 
-Each VM's disk is in `vm/threads` in the T3 home folder, `vm/slots` when it runs isolated, or `/var/lib/f10-vm/<uid>/slots` when it runs jailed, and **Delete VM** frees it; archiving the thread keeps it. A disk doesn't shrink when the VM deletes files, only when you delete the VM. Keep the `vm` folder on one file system: don't move `vm/threads`, `vm/slots` or `vm/images` to another disk with a link.
+Each VM's disk is in `vm/threads` in the T3 home folder, or `vm/slots` when it runs isolated, and **Delete VM** frees it; archiving the thread keeps it. A disk doesn't shrink when the VM deletes files, only when you delete the VM. Keep the `vm` folder on one file system: don't move `vm/threads`, `vm/slots` or `vm/images` to another disk with a link.
 
-When a VM fails to start or stops unexpectedly, its folder holds `serial.log` (the VM's console) and `firecracker.log`, and `journalctl --user -u 'f10-vm-*'` shows what systemd saw (for a jailed VM, see [The jailer](#the-jailer)).
+When a VM fails to start or stops unexpectedly, its folder holds `serial.log` (the VM's console) and `firecracker.log`, and `journalctl --user -u 'f10-vm-*'` shows what systemd saw.
 
 A project's VM threads share a read-only copy of its repository in `vm/layers`, with what its [setup](#project-setup) installed, so a VM's disk holds only the files the agent changes and those that differ on its branch. Once a copy is a week old, new VM threads get a fresh one. A copy is removed when no VM uses it any more. T3 Code also keeps a copy of each VM thread's Claude history in `vm/mirrors`, so the conversation survives **Delete VM**; it's removed with the thread.

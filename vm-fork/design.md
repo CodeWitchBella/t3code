@@ -43,23 +43,17 @@ Each was weighed before v1. Revisit one only when its reason no longer holds; op
   and hands each VM on its own drive, so it always matches the server and a new build needs no
   image rebuild. Its protocol carries process ids, so reattaching to a process after a restore can
   come later without a new transport.
-- **A setuid helper or a sudo rule to start the jailer.** The jailer must start as root, once per
-  VM. A setuid helper is custom root code that parses whatever the user's processes hand it. A sudo
-  rule or wrapper makes the jailer sudo's child, so the server neither has its PID nor sees its
-  exit, and each rule widens what the user may run as root. A root-owned systemd template unit
-  fixes every argument, polkit lets only that user start, stop, clean and kill exactly their own
-  units, and systemd owns the process, its namespaces and its exit, as the user manager already
-  does for unjailed VMs.
-- **Other ways to give each jailed VM its own uid.** Jailed VMs run as `<prefix><slot>`, joined as
-  text in the unit, with their files left the user's and ACL entries for the VM while it runs.
-  `DynamicUser=` moves the state under root's `/var/lib/private`, out of the server's reach, and a
-  changing uid makes systemd chown the thread's folder recursively, store files hard-linked into it
-  included; nor is there a specifier the jailer could take the uid from. A static user or a
-  template file per slot needs the same chowns, plus thousands of passwd entries or unit files. A
-  root-owned launcher mapping thread ids to uids is new root code. An `EnvironmentFile=` with the
-  uid is written by the user, so nothing would check its range. A shared group needs the user in
-  every VM's group, since Firecracker drops supplementary groups, and exposes group-readable files
-  in `0750` homes.
+- **Firecracker's jailer.** It starts as root once per VM, so it needed a root-owned systemd
+  template, a polkit rule letting the user start exactly their own units, an SELinux module, a
+  system-wide uid block, and copies of every boot file outside the T3 home. A setuid helper or a
+  sudo rule to start it instead is custom root code or makes it sudo's child, out of the server's
+  sight. Subordinate ids give each VM its own uid without root (`f10-vm-launch` with bwrap), and
+  where the host restricts that (Ubuntu), the one root step installs only the launcher.
+- **Other ways to give each isolated VM its own uid.** Isolated VMs run as a subordinate uid per
+  slot, with their files left the user's and ACL entries for the VM while it runs. `DynamicUser=`
+  or a static user per slot needs root, and a changing uid chowns the thread's folder, store files
+  hard-linked into it included. A shared group needs the user in every VM's group, since
+  Firecracker drops supplementary groups, and exposes group-readable files in `0750` homes.
 - **Keeping VMs running across server restarts.** The proxy socket and every agent connection end with
   the server, so the turn in flight needs the resume path either way, and a VM with no server has
   nothing to idle-stop it. The server stop hibernates every VM instead, sessions or not

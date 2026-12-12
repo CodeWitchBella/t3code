@@ -17,8 +17,7 @@ commit records how.
 - **VM launches are local only.** MCP refuses a VM request bound for a linked environment
   (`McpToolAccess.routed`), because a peer that predates VM threads would start a host worktree.
   Allowing it needs a peer capability check.
-- **Untested surfaces.** The packaged desktop app, and the Flatpak installed and running VMs. A jailed run on Ubuntu 26.04; the jailer is checked
-  on Fedora only.
+- **Untested surfaces.** The packaged desktop app, and the Flatpak installed and running VMs.
 - **A VM turn's diff includes what it pulled.** Host turns leave out files a pull or merge
   brought in (`listAuthoredPaths`); VM turns count every change in `/workspace` as the turn's own.
 - **Previews and dev-server detection** for VM threads, through the exec seam.
@@ -26,15 +25,13 @@ commit records how.
   take them. Its files are also read-only and text-only there.
 - **Starting a VM thread from uncommitted local changes.** **VM on current checkout** covers
   committed work only.
-- **Jailer setup.** Moving VMs back to the T3 home on `vm uninstall-jailer` (today it deletes or
-  keeps their disks). The setup as an RPM or deb package.
 - **More providers.** ACP providers first (shared runtime), then Codex, which needs one app-server
   per VM.
 - **Topology.** VM hosts other than the server's machine; the host-to-guest transport already sits
   behind `VmRuntime`.
 - **CI.** `vm:prove` in CI on KVM-capable runners.
-- **aarch64 hosts.** `aarch64-linux` outputs in `nix/flake.nix` (Firecracker, the jailer, and a
-  guest kernel from Firecracker's aarch64 CI config), an aarch64 rootfs from CI, the guest agent
+- **aarch64 hosts.** `aarch64-linux` outputs in `nix/flake.nix` (Firecracker, bwrap, `f10-vm-launch`
+  and a guest kernel from Firecracker's aarch64 CI config), an aarch64 rootfs from CI, the guest agent
   built for aarch64, per-architecture pins in `guestImage.ts`, and an install script that accepts
   aarch64. Needs an aarch64 host with KVM to run `vm:prove` on. Untested so far: the image pins and
   the agent are x86_64 only.
