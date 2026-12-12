@@ -3,7 +3,6 @@ import { assert, describe, it } from "@effect/vitest";
 import * as Duration from "effect/Duration";
 import * as Effect from "effect/Effect";
 import * as FileSystem from "effect/FileSystem";
-import * as Option from "effect/Option";
 import * as Path from "effect/Path";
 import * as TestClock from "effect/testing/TestClock";
 
@@ -36,16 +35,7 @@ describe("image folders", () => {
           if (directory !== root) yield* fs.utimes(directory, at, at);
         });
         const folder = (letter: string) => path.join(root, letter.repeat(64));
-        // Jailed threads link the jailed store's copies, found from the source file's identity.
-        const copied = new Set<bigint | undefined>();
-        const sweep = sweepImageFolders({
-          root,
-          copyLinked: (file) =>
-            fs.stat(file).pipe(
-              Effect.map((info) => copied.has(Option.getOrUndefined(info.ino))),
-              Effect.orElseSucceed(() => false),
-            ),
-        });
+        const sweep = sweepImageFolders({ root });
         yield* image(folder("a"), 1);
         // Idle, but one of the two last used.
         yield* image(folder("b"), 20);
@@ -53,9 +43,6 @@ describe("image folders", () => {
         yield* image(folder("c"), 40);
         yield* fs.link(path.join(folder("c"), "rootfs.ext4"), path.join(threads, "rootfs.ext4"));
         yield* image(folder("d"), 25);
-        // Idle, and a jailed thread links a copy of its kernel.
-        yield* image(folder("9"), 30);
-        copied.add(Option.getOrUndefined((yield* fs.stat(path.join(folder("9"), "vmlinux"))).ino));
         // A server from before image folders kept its image in the root itself.
         yield* image(root, 50);
         yield* fs.writeFileString(path.join(root, "unrelated"), "");
@@ -67,14 +54,12 @@ describe("image folders", () => {
         yield* sweep;
         assert.deepEqual((yield* fs.readDirectory(root)).toSorted(), [
           "8".repeat(64),
-          "9".repeat(64),
           "a".repeat(64),
           "b".repeat(64),
           "c".repeat(64),
           "unrelated",
         ]);
         yield* fs.remove(folder("8"), { recursive: true });
-        copied.clear();
 
         // A boot over c makes it one of the two last used, with a new folder; b no longer is.
         yield* image(folder("e"), 0);

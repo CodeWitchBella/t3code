@@ -25,7 +25,7 @@ describe("vmSlots", () => {
       const second = yield* makeVmSlots(input);
       const slotDirectory = (slot: number) =>
         path.join(input.slotsDirectory, String(slot).padStart(5, "0"));
-      // As the unit's start does, under the lock.
+      // As the runtime does, under the lock.
       const create = (slot: number) => fs.makeDirectory(slotDirectory(slot), { recursive: true });
 
       const ids = Array.from({ length: 12 }, (_, index) => `vm-${index}`);
@@ -40,7 +40,7 @@ describe("vmSlots", () => {
       );
       assert.equal(yield* second.slotFor("vm-0", create), assigned[0]);
 
-      // As Delete VM does: systemd removes the directory, then the slot goes back.
+      // As Delete VM does: the directory goes, then the slot goes back.
       yield* fs.remove(slotDirectory(assigned[0] ?? -1), { recursive: true });
       yield* first.freeSlot("vm-0");
       assert.isTrue(Option.isNone(yield* second.lookup("vm-0")));
@@ -56,8 +56,8 @@ describe("vmSlots", () => {
       const written = JSON.parse(
         yield* fs.readFileString(path.join(input.mapDirectory, SLOT_MAP_FILE)),
       );
-      assert.equal(written.slots["vm-new"], assigned[0]);
-      assert.equal(written.slots["vm-later"], assigned[1]);
+      assert.equal(written.slots["vm-new"].slot, assigned[0]);
+      assert.equal(written.slots["vm-later"].slot, assigned[1]);
       assert.isUndefined(written.slots["vm-0"]);
       assert.isUndefined(written.slots["vm-1"]);
     }).pipe(Effect.scoped, Effect.provide(NodeServices.layer)),
@@ -80,7 +80,6 @@ describe("vmSlots", () => {
         return makeVmSlots({
           mapDirectory,
           slotsDirectory,
-          shared: true,
           unitLoaded: (unit) => Effect.sync(() => loaded.has(unit)),
         }).pipe(Effect.map((slots) => ({ slots, create })));
       };

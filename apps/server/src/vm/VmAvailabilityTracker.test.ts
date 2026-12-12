@@ -69,13 +69,15 @@ it.effect(
     }).pipe(Effect.scoped),
 );
 
-it.effect("requires the jailer once it first sees the setup, and never overrides a choice", () =>
+it.effect("requires isolation once it first sees it, and never overrides a choice", () =>
   Effect.gen(function* () {
     const settings = yield* Ref.make<typeof DEFAULT_SERVER_SETTINGS>(DEFAULT_SERVER_SETTINGS);
     const updates = yield* Ref.make(0);
     const layer = VmAvailabilityTracker.layer.pipe(
       Layer.provideMerge(
-        VmRuntimeFake.layer({ availability: { available: true, jailer: { status: "jailed" } } }),
+        VmRuntimeFake.layer({
+          availability: { available: true, isolation: { level: "isolated" } },
+        }),
       ),
       Layer.provide(
         Layer.mock(ServerSettings.ServerSettingsService)({
@@ -101,16 +103,16 @@ it.effect("requires the jailer once it first sees the setup, and never overrides
     yield* Effect.gen(function* () {
       const tracker = yield* VmAvailabilityTracker.VmAvailabilityTracker;
       yield* tracker.refresh;
-      assert.isTrue((yield* Ref.get(settings)).vm.vmRequireJailer);
+      assert.isTrue((yield* Ref.get(settings)).vm.vmRequireIsolation);
       yield* tracker.refresh;
       assert.equal(yield* Ref.get(updates), 1);
 
       yield* Ref.update(settings, (current) => ({
         ...current,
-        vm: { ...current.vm, vmRequireJailer: false },
+        vm: { ...current.vm, vmRequireIsolation: false },
       }));
       yield* tracker.refresh;
-      assert.isFalse((yield* Ref.get(settings)).vm.vmRequireJailer);
+      assert.isFalse((yield* Ref.get(settings)).vm.vmRequireIsolation);
       assert.equal(yield* Ref.get(updates), 1);
     }).pipe(Effect.provide(layer));
   }).pipe(Effect.scoped),

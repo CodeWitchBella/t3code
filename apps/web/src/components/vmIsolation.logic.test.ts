@@ -4,8 +4,7 @@ import { describe, expect, it } from "vite-plus/test";
 import {
   resolveVmImageStatus,
   resolveVmIsolation,
-  resolveVmJailerStatus,
-  resolveVmJailing,
+  resolveVmIsolationLevel,
   resolveVmStatus,
   resolveVmWorkspaceOption,
 } from "./vmIsolation.logic";
@@ -203,35 +202,6 @@ describe("resolveVmImageStatus", () => {
   });
 });
 
-describe("resolveVmJailerStatus", () => {
-  const missing = {
-    status: "not-installed",
-    installCommand: "f10 vm install-jailer | sudo sh",
-  } as const;
-
-  it("blocks VM starts only while the jailer is required and not working", () => {
-    expect(resolveVmJailerStatus(missing, true)).toMatchObject({
-      blocking: true,
-      installCommand: "f10 vm install-jailer | sudo sh",
-    });
-    expect(resolveVmJailerStatus(missing, false).blocking).toBe(false);
-    expect(
-      resolveVmJailerStatus(
-        { status: "outdated", detail: "/usr/libexec/f10-vm is missing." },
-        true,
-      ),
-    ).toMatchObject({
-      message: "The jailer setup is out of date: /usr/libexec/f10-vm is missing.",
-      blocking: true,
-    });
-    expect(resolveVmJailerStatus({ status: "jailed" }, true)).toMatchObject({
-      jailed: true,
-      blocking: false,
-      installCommand: null,
-    });
-  });
-});
-
 describe("resolveVmIsolation", () => {
   it("shows the level, why it isn't higher, and the command that raises it", () => {
     const fixCommand =
@@ -260,29 +230,18 @@ describe("resolveVmIsolation", () => {
       fixPrompt: "To fix it, run this in a terminal on the server's host:",
       blocking: true,
     });
-    // The jailer's own row shows its install command.
-    expect(
-      resolveVmIsolation({
-        reason: "jailer-required",
-        fixCommand: "f10 vm install-jailer | sudo sh",
-      }),
-    ).toMatchObject({ blocking: true, fixCommand: null });
   });
 });
 
-describe("resolveVmJailing", () => {
-  it("says how a VM is isolated, and that a running one from an older server isn't jailed", () => {
-    expect(resolveVmJailing({ status: "stopped", isolation: "isolated" })).toBe(
+describe("resolveVmIsolationLevel", () => {
+  it("says how a VM is isolated, once it has a disk", () => {
+    expect(resolveVmIsolationLevel({ status: "stopped", isolation: "isolated" })).toBe(
       "Isolated: runs as a user ID of its own, under Landlock.",
     );
-    expect(resolveVmJailing({ status: "running", isolation: "contained" })).toBe(
+    expect(resolveVmIsolationLevel({ status: "running", isolation: "contained" })).toBe(
       "Contained: runs as your user, sandboxed, under Landlock.",
     );
-    expect(resolveVmJailing({ status: "stopped", jailed: true })).toBe(
-      "Jailed by Firecracker's jailer.",
-    );
-    expect(resolveVmJailing({ status: "running" })).toBe("Runs without Firecracker's jailer.");
-    // A stopped VM's next start picks its home, so it isn't unjailed yet.
-    expect(resolveVmJailing({ status: "stopped" })).toBeNull();
+    // A stopped VM's next start picks its level.
+    expect(resolveVmIsolationLevel({ status: "stopped" })).toBeNull();
   });
 });

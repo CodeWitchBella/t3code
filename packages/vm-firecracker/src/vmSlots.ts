@@ -1,7 +1,7 @@
 /**
- * Which slot, and so which uid, each slotted VM holds. Both maps are the user's, shared by all its T3
- * homes; isolated entries name their home's `vm/slots` and their unit, free once that slot
- * directory is gone and the unit isn't loaded.
+ * Which slot, and so which uid, each isolated VM holds. The map is the user's, shared by all its T3
+ * homes; entries name their home's `vm/slots` and their unit, free once that slot directory is
+ * gone and the unit isn't loaded.
  * Changes run under `flock` held by a child process, which the kernel releases if the server dies.
  */
 import * as Effect from "effect/Effect";
@@ -12,7 +12,7 @@ import * as Schema from "effect/Schema";
 import * as Stream from "effect/Stream";
 import { ChildProcess, ChildProcessSpawner } from "effect/process";
 
-import { formatSlot, VM_UID_BLOCK } from "./jailer.ts";
+import { formatSlot, SLOT_LIMIT } from "./vmLayout.ts";
 
 export class VmSlotError extends Schema.TaggedError<VmSlotError>()("VmSlotError", {
   // `full`: every slot the user's ids allow is taken.
@@ -24,20 +24,17 @@ export class VmSlotError extends Schema.TaggedError<VmSlotError>()("VmSlotError"
   }
 }
 
-const Slot = Schema.Int.check(Schema.isBetween({ minimum: 0, maximum: VM_UID_BLOCK - 1 }));
+const Slot = Schema.Int.check(Schema.isBetween({ minimum: 0, maximum: SLOT_LIMIT - 1 }));
 const SlotMap = Schema.Struct({
   version: Schema.Literal(1),
-  /** VM id → slot, and in a shared map the slots folder it is in and its unit. */
+  /** VM id → its slot, the slots folder it is in, and its unit. */
   slots: Schema.Record(
     Schema.String,
-    Schema.Union([
-      Slot,
-      Schema.Struct({
-        slot: Slot,
-        slotsDirectory: Schema.String,
-        unit: Schema.optionalKey(Schema.String),
-      }),
-    ]),
+    Schema.Struct({
+      slot: Slot,
+      slotsDirectory: Schema.String,
+      unit: Schema.optionalKey(Schema.String),
+    }),
   ),
 });
 const SlotMapJson = Schema.fromJsonString(SlotMap);
@@ -51,10 +48,8 @@ const LOCK_TIMEOUT_SECONDS = "10";
 export const makeVmSlots = Effect.fnUntraced(function* (input: {
   /** The user's folder holding the map. */
   readonly mapDirectory: string;
-  /** Where each slot's directory is made. */
+  /** Where each slot's directory is made: this T3 home's `vm/slots`. */
   readonly slotsDirectory: string;
-  /** T3 homes with slots folders of their own share the map (isolated). */
-  readonly shared?: boolean;
   /**
    * Whether a unit is loaded in the manager running the map's VMs: a shared entry whose slot
    * directory is gone still holds its uid while its unit runs. True when that can't be told.
@@ -82,12 +77,7 @@ export const makeVmSlots = Effect.fnUntraced(function* (input: {
       ),
     );
     if (text === undefined) return new Map<string, Entry>();
-    return new Map(
-      Object.entries((yield* decodeMap(text)).slots).map(([vm, entry]) => [
-        vm,
-        typeof entry === "number" ? { slot: entry, slotsDirectory: input.slotsDirectory } : entry,
-      ]),
-    );
+    return new Map(Object.entries((yield* decodeMap(text)).slots));
   }).pipe(Effect.mapError((cause) => new VmSlotError({ reason: "unreadable", cause })));
 
   /** This T3 home's VMs and their slots. */
@@ -105,10 +95,7 @@ export const makeVmSlots = Effect.fnUntraced(function* (input: {
   const write = Effect.fnUntraced(
     function* (entries: ReadonlyMap<string, Entry>) {
       const pending = `${mapFile}.${process.pid}.pending`;
-      const slots = Object.fromEntries(
-        Array.from(entries, ([vm, entry]) => [vm, input.shared === true ? entry : entry.slot]),
-      );
-      const text = yield* encodeMap({ version: 1, slots });
+      const text = yield* encodeMap({ version: 1, slots: Object.fromEntries(entries) });
       yield* fs.writeFileString(pending, text, { mode: 0o600 });
       yield* fs.rename(pending, mapFile);
     },
@@ -162,11 +149,11 @@ export const makeVmSlots = Effect.fnUntraced(function* (input: {
     options: {
       /** Slots from 0 up to this are free to take. */
       readonly capacity?: number;
-      /** The VM's unit, recorded in a shared map. */
+      /** The VM's unit, recorded in its entry. */
       readonly unit?: string;
     } = {},
   ) {
-    const capacity = options.capacity ?? VM_UID_BLOCK;
+    const capacity = options.capacity ?? SLOT_LIMIT;
     const hasDirectory = (slot: number, slotsDirectory = input.slotsDirectory) =>
       fs.exists(path.join(slotsDirectory, formatSlot(slot))).pipe(Effect.orElseSucceed(() => true));
     const unitLoaded = (unit: string | undefined) =>
@@ -202,7 +189,7 @@ export const makeVmSlots = Effect.fnUntraced(function* (input: {
         }
         if (slot === undefined) {
           const taken = new Set(Array.from(entries.values(), (entry) => entry.slot));
-          const limit = Math.min(capacity, VM_UID_BLOCK);
+          const limit = Math.min(capacity, SLOT_LIMIT);
           for (let free = 0; free < limit && slot === undefined; free++) {
             // A directory no entry names holds something; it never goes to another thread.
             if (!taken.has(free) && !(yield* hasDirectory(free))) slot = free;

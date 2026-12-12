@@ -1,4 +1,4 @@
-import type { VmAvailability, VmIsolation, VmJailerStatus, VmState } from "@t3tools/contracts";
+import type { VmAvailability, VmIsolation, VmState } from "@t3tools/contracts";
 import { LINUX_DESKTOP_ENTRY_ID } from "@t3tools/shared/distribution";
 import { msg } from "gt-react";
 
@@ -131,54 +131,6 @@ export function resolveVmImageStatus(
 }
 
 /**
- * The host's jailer setup as the VM settings show it, and what it means for VM starts while
- * `required` (`vmRequireJailer`). `blocking`: required and not working, so no VM can start.
- */
-export function resolveVmJailerStatus(
-  jailer: VmJailerStatus,
-  required: boolean,
-  resolve: MessageResolver = m,
-): {
-  readonly message: string;
-  readonly consequence: string | null;
-  readonly jailed: boolean;
-  readonly blocking: boolean;
-  readonly installCommand: string | null;
-} {
-  const installCommand = jailer.installCommand ?? null;
-  if (jailer.status === "jailed") {
-    return {
-      message: resolve(msg("Jailed. VMs run under Firecracker's jailer.")),
-      consequence: null,
-      jailed: true,
-      blocking: false,
-      installCommand: null,
-    };
-  }
-  const message =
-    jailer.status === "not-installed"
-      ? resolve(msg("The jailer isn't installed."))
-      : jailer.detail === undefined
-        ? resolve(msg("The jailer setup is out of date."))
-        : resolve(msg`The jailer setup is out of date: ${{ detail: jailer.detail }}`);
-  return {
-    message,
-    consequence: required
-      ? resolve(
-          msg("VMs can't start until it's installed. Run this in a terminal on the server's host:"),
-        )
-      : resolve(
-          msg(
-            "VMs run without it, as your user. To jail them, run this in a terminal on the server's host:",
-          ),
-        ),
-    jailed: false,
-    blocking: required,
-    installCommand,
-  };
-}
-
-/**
  * The isolation level VMs start at, as the VM settings show it. `blocking`: no level is possible,
  * so no VM starts. `fixCommand` raises the level, or lets VMs start at all.
  */
@@ -194,21 +146,19 @@ export function resolveVmIsolation(
   readonly fixCommand: string | null;
 } {
   const message =
-    isolation.level === "jailed"
-      ? resolve(msg("VMs run jailed, under Firecracker's jailer."))
-      : isolation.level === "isolated"
+    isolation.level === "isolated"
+      ? resolve(
+          msg(
+            "VMs run isolated: each as a user ID of its own with no groups, in a jail under Landlock.",
+          ),
+        )
+      : isolation.level === "contained"
         ? resolve(
             msg(
-              "VMs run isolated: each as a user ID of its own with no groups, in a jail under Landlock.",
+              "VMs run contained: as your user, in a sandboxed service under Landlock, but not isolated from each other.",
             ),
           )
-        : isolation.level === "contained"
-          ? resolve(
-              msg(
-                "VMs run contained: as your user, in a sandboxed service under Landlock, but not isolated from each other.",
-              ),
-            )
-          : resolve(msg("VMs can't start on this server."));
+        : resolve(msg("VMs can't start on this server."));
   const reason = (() => {
     switch (isolation.reason) {
       case "launcher-missing":
@@ -229,14 +179,11 @@ export function resolveVmIsolation(
             "Your user has too few subordinate IDs (/etc/subuid and /etc/subgid) for isolated VMs.",
           ),
         );
-      case "jailer-required":
-        return resolve(msg("VMs are required to run under the jailer, which isn't working."));
       default:
         return null;
     }
   })();
-  // The jailer's row shows its install command.
-  const fixCommand = isolation.reason === "jailer-required" ? null : (isolation.fixCommand ?? null);
+  const fixCommand = isolation.fixCommand ?? null;
   return {
     message,
     reason,
@@ -426,20 +373,16 @@ export function resolveVmStatus(
   }
 }
 
-/** How the VM is isolated, for the VM badge's tooltip. Only a running VM says it isn't. */
-export function resolveVmJailing(
+/** How the VM is isolated, for the VM badge's tooltip. */
+export function resolveVmIsolationLevel(
   state: VmState | undefined,
   resolve: MessageResolver = m,
 ): string | null {
-  if (state?.jailed === true || state?.isolation === "jailed") {
-    return resolve(msg("Jailed by Firecracker's jailer."));
-  }
   if (state?.isolation === "isolated") {
     return resolve(msg("Isolated: runs as a user ID of its own, under Landlock."));
   }
   if (state?.isolation === "contained") {
     return resolve(msg("Contained: runs as your user, sandboxed, under Landlock."));
   }
-  if (state?.status === "running") return resolve(msg("Runs without Firecracker's jailer."));
   return null;
 }

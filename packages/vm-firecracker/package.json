@@ -35,13 +35,13 @@
       "types": "./src/systemdUnits.ts",
       "import": "./src/systemdUnits.ts"
     },
-    "./jailer": {
-      "types": "./src/jailer.ts",
-      "import": "./src/jailer.ts"
+    "./layout": {
+      "types": "./src/vmLayout.ts",
+      "import": "./src/vmLayout.ts"
     },
-    "./jailer-script": {
-      "types": "./src/jailerScript.ts",
-      "import": "./src/jailerScript.ts"
+    "./legacy-jailer-script": {
+      "types": "./src/legacyJailerScript.ts",
+      "import": "./src/legacyJailerScript.ts"
     },
     "./launcher-script": {
       "types": "./src/launcherScript.ts",

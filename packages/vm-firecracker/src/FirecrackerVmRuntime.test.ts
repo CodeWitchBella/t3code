@@ -33,26 +33,11 @@ import { ChildProcess, ChildProcessSpawner } from "effect/process";
 import { makeUserConfigDrives } from "./claudeUserConfig.ts";
 import * as FirecrackerVmRuntime from "./FirecrackerVmRuntime.ts";
 import { currentImageDirectory } from "./guestImage.ts";
-import {
-  BUS_POLICY_FILE,
-  JAILED_SLOT_MAP,
-  JAILED_STATE_ROOT,
-  JAILED_USER_FOLDERS,
-  JAILER_DIRECTORY,
-  formatSlot,
-  jailedRoot,
-  jailedSlots,
-  jailedUnitName,
-  jailedUnitTemplate,
-  jailerVersion,
-  polkitRulesFile,
-  renderJailedUnit,
-  uidRangesFile,
-  VmJailerHost,
-} from "./jailer.ts";
 import { GUEST_AGENT_BUILD_PATH } from "./guestAgentDrive.ts";
-import { LAUNCHER, type LauncherProbe, SYSTEM_LAUNCHER, VmLauncherHost } from "./launcher.ts";
+import { LegacyJailedStateRoot } from "./legacyJailer.ts";
+import { LAUNCHER, type LauncherProbe, VmLauncherHost } from "./launcher.ts";
 import { processIdentity, readRecord, RECORD_FILE, writeRecord } from "./processRecords.ts";
+import { formatSlot } from "./vmLayout.ts";
 import { SLOT_MAP_FILE } from "./vmSlots.ts";
 import * as SystemdUnits from "./systemdUnits.ts";
 import * as VmProxy from "./VmProxy.ts";
@@ -99,18 +84,9 @@ const hasKvmAndImages = (() => {
   }
 })();
 
-const JAILED_UNIT = /^f10-vm-(\d+)@([0-9]{5})\.service$/u;
-
-/**
- * A manager that holds `loaded` units and records what it is asked. As the system manager, a
- * jailed unit's start makes its slot's directory under `stateRoot`, as `StateDirectory=` does,
- * and with no VM record in it skips, as `ExecCondition=` does; with one it fails: these tests stop
- * before any Firecracker would run.
- */
-const fakeManager = (
-  manager: SystemdUnits.SystemdManager,
+/** A user manager that holds `loaded` units and records what it is asked. */
+const fakeUnits = (
   loaded: ReadonlyArray<string>,
-  stateRoot?: string,
   /** Called as a transient unit starts, with what the server set up for it. */
   onTransient?: (unit: SystemdUnits.TransientUnit) => void,
 ) => {
@@ -118,15 +94,7 @@ const fakeManager = (
   const stopped: Array<string> = [];
   const calls: Array<string> = [];
   const transients: Array<SystemdUnits.TransientUnit> = [];
-  const unsupported = Effect.die(new Error(`Not supported by the fake ${manager} manager.`));
-  const threadDirectory = (name: string) => {
-    const match = JAILED_UNIT.exec(name);
-    return match === null || stateRoot === undefined
-      ? undefined
-      : NodePath.join(stateRoot, match[1] ?? "", "slots", match[2] ?? "");
-  };
   const shape: SystemdUnits.SystemdUnitsShape = {
-    manager,
     // Recorded, then failed: no Firecracker runs.
     startTransient: (name, unit) =>
       Effect.suspend(() => {
@@ -135,42 +103,17 @@ const fakeManager = (
         onTransient?.(unit);
         return Effect.fail(
           new SystemdUnits.SystemdJobError({
-            manager,
             method: "StartTransientUnit",
             unit: name,
             result: "failed",
           }),
         );
       }),
-    start: (name) =>
-      Effect.suspend(() => {
-        calls.push(`start ${name}`);
-        const directory = threadDirectory(name);
-        if (directory === undefined) return unsupported;
-        NodeFS.mkdirSync(directory, { recursive: true, mode: 0o700 });
-        if (NodeFS.existsSync(NodePath.join(directory, RECORD_FILE))) {
-          return Effect.fail(
-            new SystemdUnits.SystemdJobError({
-              manager,
-              method: "StartUnit",
-              unit: name,
-              result: "failed",
-            }),
-          );
-        }
-        return Effect.void;
-      }),
     stop: (name) =>
       Effect.sync(() => {
         calls.push(`stop ${name}`);
         stopped.push(name);
         units.delete(name);
-      }),
-    clean: (name, what) =>
-      Effect.sync(() => {
-        calls.push(`clean ${name} ${what.join(",")}`);
-        const directory = threadDirectory(name);
-        if (directory !== undefined) NodeFS.rmSync(directory, { recursive: true, force: true });
       }),
     list: () => Effect.sync(() => Array.from(units, (name) => ({ name, activeState: "active" }))),
     read: (name) =>
@@ -181,43 +124,24 @@ const fakeManager = (
       ),
     watch: () => Effect.succeed(Stream.never),
   };
-  return { stopped, calls, transients, shape };
-};
-
-/** A user manager that holds `loaded` units and records what it is asked to stop. */
-const fakeUnits = (
-  loaded: ReadonlyArray<string>,
-  onTransient?: (unit: SystemdUnits.TransientUnit) => void,
-) => {
-  const fake = fakeManager("user", loaded, undefined, onTransient);
-  return { ...fake, layer: Layer.succeed(SystemdUnits.SystemdUnits, fake.shape) };
-};
-
-const fakeSystemUnits = (loaded: ReadonlyArray<string>, stateRoot: string) => {
-  const fake = fakeManager("system", loaded, stateRoot);
-  return { ...fake, layer: Layer.succeed(SystemdUnits.SystemdSystemUnits, fake.shape) };
-};
-
-/** A jailer setup in `baseDir/jail`, owned by the test's own user instead of root. */
-const jailerHostIn = (baseDir: string) => {
-  const root = NodePath.join(baseDir, "jail");
   return {
-    libexec: NodePath.join(root, "libexec"),
-    stateRoot: NodePath.join(root, "var"),
-    systemdDirectory: NodePath.join(root, "systemd"),
-    polkitDirectory: NodePath.join(root, "polkit"),
-    busPolicyDirectory: NodePath.join(root, "dbus"),
-    selinuxfs: NodePath.join(root, "selinux"),
-    owner: process.getuid?.() ?? 1000,
+    stopped,
+    calls,
+    transients,
+    shape,
+    layer: Layer.succeed(SystemdUnits.SystemdUnits, shape),
   };
 };
 
-/** A root-installed launcher in `baseDir`, owned by the test's own user, unless the host's. */
-const launcherHostIn = (baseDir: string, host?: true) => ({
-  systemLauncher: host ? SYSTEM_LAUNCHER : NodePath.join(baseDir, "system-launcher"),
-  systemOwner: host ? 0 : uid,
+/** A root-installed launcher in `baseDir`, owned by the test's own user. */
+const launcherHostIn = (baseDir: string) => ({
+  systemLauncher: NodePath.join(baseDir, "system-launcher"),
+  systemOwner: uid,
   slotMap: NodePath.join(baseDir, "slot-map"),
 });
+
+/** Where a test's runtime looks for jailer leftovers, in place of `/var/lib/f10-vm`. */
+const legacyStateRoot = (baseDir: string) => NodePath.join(baseDir, "jail-legacy");
 
 const vmDirectories = new Map<string, string>();
 /**
@@ -282,10 +206,7 @@ const buildRuntime = (input: {
   readonly proxy?: (connection: VmProxyConnection) => Effect.Effect<void>;
   readonly repository?: (threadId: ThreadId) => Effect.Effect<VmThreadRepository | undefined>;
   readonly units?: Layer.Layer<SystemdUnits.SystemdUnits>;
-  readonly systemUnits?: Layer.Layer<SystemdUnits.SystemdSystemUnits>;
-  readonly requireJailer?: boolean;
-  /** The host's own jailer setup and system manager, instead of fakes. */
-  readonly hostJailer?: true;
+  readonly requireIsolation?: boolean;
   readonly imageGate?: Effect.Effect<
     Effect.Effect<void, { readonly message: string }> | undefined,
     { readonly message: string }
@@ -307,22 +228,13 @@ const buildRuntime = (input: {
     Effect.andThen(
       Layer.buildWithScope(
         FirecrackerVmRuntime.layer.pipe(
-          Layer.provide(input.units ?? SystemdUnits.layer("user")),
+          Layer.provide(input.units ?? SystemdUnits.layer),
+          // Never the host's: its jailer leftovers or isolated slot map.
           Layer.provide(
-            input.hostJailer
-              ? SystemdUnits.layerSystem
-              : (input.systemUnits ??
-                  fakeSystemUnits([], jailerHostIn(input.baseDir).stateRoot).layer),
-          ),
-          // Never the host's unless asked: an installed setup would make every test here jailed.
-          Layer.provide(
-            input.hostJailer
-              ? Layer.empty
-              : Layer.succeed(VmJailerHost, jailerHostIn(input.baseDir)),
-          ),
-          // Never the user's isolated slot map.
-          Layer.provide(
-            Layer.succeed(VmLauncherHost, launcherHostIn(input.baseDir, input.hostJailer)),
+            Layer.mergeAll(
+              Layer.succeed(LegacyJailedStateRoot, legacyStateRoot(input.baseDir)),
+              Layer.succeed(VmLauncherHost, launcherHostIn(input.baseDir)),
+            ),
           ),
           Layer.provide(
             Layer.succeed(VmRuntimeConfig, {
@@ -332,9 +244,9 @@ const buildRuntime = (input: {
                 ...DEFAULT_SERVER_SETTINGS.vm,
                 memoryMib: input.memoryMib?.() ?? 1024,
                 idleTimeoutMinutes: input.idleTimeoutMinutes ?? 10,
-                ...(input.requireJailer === undefined
+                ...(input.requireIsolation === undefined
                   ? {}
-                  : { vmRequireJailer: input.requireJailer }),
+                  : { vmRequireIsolation: input.requireIsolation }),
               })),
               ...(input.shutdownLimit === undefined ? {} : { shutdownLimit: input.shutdownLimit }),
             }),
@@ -1076,10 +988,6 @@ describe("FirecrackerVmRuntime", () => {
         });
         const availability = yield* runtime.availability;
         assert.isTrue(availability.available);
-        assert.deepEqual(availability.jailer, {
-          status: "not-installed",
-          installCommand: "f10 vm install-jailer | sudo sh",
-        });
         // Through the image folder's launcher, at the strongest level this host allows.
         assert.isDefined(availability.isolation?.level);
 
@@ -1315,7 +1223,7 @@ describe("FirecrackerVmRuntime", () => {
           assert.equal(yield* fs.readLink(`${firecracker}/cwd`), directory);
           assert.equal(yield* fs.readFileString(`${firecracker}/environ`), "");
         } else {
-          // Isolated: in its jail, as its slot's own uid.
+          // Isolated: in its sandbox, as its slot's own uid.
           const status = yield* fs.readFileString(`${firecracker}/status`);
           assert.notMatch(status, new RegExp(`^Uid:\\s+${uid}\\s`, "mu"));
         }
@@ -1350,10 +1258,7 @@ describe("FirecrackerVmRuntime", () => {
         assert.isUndefined(yield* units.read(unit));
         assert.isFalse(yield* fs.exists(record));
         yield* fs.remove(path.join(baseDir, "vm"), { recursive: true });
-      }).pipe(
-        Effect.scoped,
-        Effect.provide(Layer.merge(NodeServices.layer, SystemdUnits.layer("user"))),
-      ),
+      }).pipe(Effect.scoped, Effect.provide(Layer.merge(NodeServices.layer, SystemdUnits.layer))),
   );
 });
 
@@ -1471,10 +1376,7 @@ describe("FirecrackerVmRuntime project setup", () => {
         assert.include(failed.message, "exit code 3");
         assert.include(failed.message, "setup broke here");
         yield* Scope.close(scope, Exit.void);
-      }).pipe(
-        Effect.scoped,
-        Effect.provide(Layer.merge(NodeServices.layer, SystemdUnits.layer("user"))),
-      ),
+      }).pipe(Effect.scoped, Effect.provide(Layer.merge(NodeServices.layer, SystemdUnits.layer))),
   );
 });
 
@@ -1496,72 +1398,13 @@ const hasKvm = (() => {
 })();
 const isLinux = HostProcess.Platform.defaultValue() === "linux";
 const uid = process.getuid?.() ?? 1000;
-// Only an exact install: an outdated one would fail the boot instead of skipping.
-const hostJailerInstalled = (() => {
-  try {
-    const root = jailedRoot(JAILED_STATE_ROOT, uid);
-    return (
-      NodeFS.readFileSync(NodePath.join(root, "VERSION"), "utf8") === jailerVersion() &&
-      NodeFS.readFileSync(NodePath.join(JAILER_DIRECTORY, "VERSION"), "utf8") === jailerVersion()
-    );
-  } catch {
-    return false;
-  }
-})();
-
-/** What `vm install-jailer` writes, in `jailerHostIn(baseDir)`; `version` breaks it when set. */
-const installFakeJailer = (baseDir: string, version = jailerVersion()) => {
-  const host = jailerHostIn(baseDir);
-  const write = (file: string, content: string, mode = 0o644) => {
-    NodeFS.mkdirSync(NodePath.dirname(file), { recursive: true, mode: 0o755 });
-    NodeFS.writeFileSync(file, content, { mode });
-  };
-  write(NodePath.join(host.libexec, "VERSION"), version);
-  write(NodePath.join(host.libexec, "jailer"), "", 0o755);
-  write(NodePath.join(host.libexec, "firecracker"), "", 0o755);
-  write(uidRangesFile(host.stateRoot), `${uid} 18791\n`);
-  write(
-    NodePath.join(host.systemdDirectory, jailedUnitTemplate(uid)),
-    renderJailedUnit({ uid, prefix: 18791 }),
-  );
-  write(NodePath.join(host.polkitDirectory, polkitRulesFile(uid)), "");
-  write(NodePath.join(host.busPolicyDirectory, BUS_POLICY_FILE), "");
-  const root = jailedRoot(host.stateRoot, uid);
-  NodeFS.mkdirSync(NodePath.join(root, "threads"), { recursive: true, mode: 0o755 });
-  NodeFS.mkdirSync(jailedSlots(host.stateRoot, uid), { mode: 0o755 });
-  for (const folder of JAILED_USER_FOLDERS) {
-    NodeFS.mkdirSync(NodePath.join(root, folder), { mode: 0o700 });
-  }
-  write(NodePath.join(root, "VERSION"), jailerVersion());
-  return root;
-};
-
-/** Stand-ins for the image: a jailed start copies them, and no test here boots them. */
+/** Stand-ins for the image, which no test here boots. */
 const fakeImages = (baseDir: string) => {
   const images = NodePath.join(baseDir, "vm", "images", IMAGE_FOLDER);
   NodeFS.mkdirSync(images, { recursive: true });
   NodeFS.writeFileSync(NodePath.join(images, "vmlinux"), "kernel");
   NodeFS.writeFileSync(NodePath.join(images, "rootfs.ext4"), "rootfs");
   NodeFS.writeFileSync(NodePath.join(images, "firecracker"), "", { mode: 0o755 });
-};
-
-/** A thread's VM in `slot`, the first free one when it is the only thread; `threads/` before slots. */
-const jailedThread = (baseDir: string, threadId: ThreadId, slot = 0) => {
-  const id = shortHash(`${NodePath.join(baseDir, "userdata")}\0${threadId}`);
-  const root = jailedRoot(jailerHostIn(baseDir).stateRoot, uid);
-  return {
-    id,
-    unit: jailedUnitName(uid, slot),
-    directory: NodePath.join(jailedSlots(jailerHostIn(baseDir).stateRoot, uid), formatSlot(slot)),
-    beforeSlots: NodePath.join(root, "threads", id),
-    map: NodePath.join(root, JAILED_SLOT_MAP, "slots.json"),
-  };
-};
-
-/** The slot map with exactly `slots`, VM id to slot. */
-const writeSlotMap = (file: string, slots: Readonly<Record<string, number>>) => {
-  NodeFS.mkdirSync(NodePath.dirname(file), { recursive: true });
-  NodeFS.writeFileSync(file, JSON.stringify({ version: 1, slots }));
 };
 
 const bootFailure = (error: { readonly _tag: string }) =>
@@ -1590,363 +1433,122 @@ const fakeLauncher = (baseDir: string, probe: Partial<LauncherProbe> = {}) => {
   return file;
 };
 
-describe("FirecrackerVmRuntime jailed", () => {
+const LEGACY_REPOSITORY = { gitDirectory: "/repo/.git", branch: "main" };
+
+/**
+ * What older F10 Code's jailer left for a thread under `/var/lib/f10-vm/<uid>`: a sparse disk over
+ * a layer of the jailed store, and a snapshot. In slot 7 of its slot map, or from before slots.
+ */
+const legacyJailedThread = (baseDir: string, threadId: ThreadId, place: "slot" | "threads") => {
+  const id = shortHash(`${NodePath.join(baseDir, "userdata")}\0${threadId}`);
+  const root = NodePath.join(legacyStateRoot(baseDir), String(uid));
+  const directory =
+    place === "slot"
+      ? NodePath.join(root, "slots", formatSlot(7))
+      : NodePath.join(root, "threads", id);
+  if (place === "slot") {
+    NodeFS.mkdirSync(NodePath.join(root, "slot-map"), { recursive: true });
+    NodeFS.writeFileSync(
+      NodePath.join(root, "slot-map", "slots.json"),
+      JSON.stringify({ version: 1, slots: { [id]: 7 } }),
+    );
+  }
+  const store = NodePath.join(root, "layers", shortHash(LEGACY_REPOSITORY.gitDirectory));
+  const layer = NodePath.join(store, "1765000000000-abcdef.sqfs");
+  NodeFS.mkdirSync(NodePath.join(directory, "hibernation"), { recursive: true });
+  NodeFS.mkdirSync(store, { recursive: true });
+  NodeFS.writeFileSync(layer, "layer", { mode: 0o444 });
+  NodeFS.linkSync(layer, NodePath.join(directory, "layer.sqfs"));
+  const disk = NodePath.join(directory, "data.ext4");
+  NodeFS.writeFileSync(disk, "disk", { mode: 0o644 });
+  NodeFS.truncateSync(disk, 256 * 1024 ** 2);
+  NodeFS.writeFileSync(NodePath.join(directory, "hibernation", "vmstate"), "state");
+  return { directory, disk, layer };
+};
+
+describe("FirecrackerVmRuntime jailer leftovers", () => {
   it.live.runIf(isLinux && hasKvm)(
-    "makes a new jailed VM's directory by starting its unit, before writing anything in it",
+    "copies a jailed VM's disk into its isolated slot on its next start, and never runs it contained",
     () =>
       Effect.gen(function* () {
         const fs = yield* FileSystem.FileSystem;
-        const baseDir = yield* fs.makeTempDirectoryScoped({ prefix: "t3-vm-jailed-" });
-        installFakeJailer(baseDir);
-        fakeImages(baseDir);
-        const system = fakeSystemUnits([], jailerHostIn(baseDir).stateRoot);
-        const scope = yield* Effect.acquireRelease(Scope.make(), (scope) =>
-          Scope.close(scope, Exit.void),
-        );
-        const runtime = yield* buildRuntime({ baseDir, scope, systemUnits: system.layer });
-        assert.deepEqual((yield* runtime.availability).jailer, { status: "jailed" });
-        const threadId = ThreadId.make("jailed-first-start");
-        const thread = jailedThread(baseDir, threadId);
-
-        // No repository to layer a disk over: the boot stops right after the directory.
-        const failed = yield* Effect.flip(runtime.ensure(threadId));
-        assert.equal(bootFailure(failed)?.stage, "disk");
-        assert.deepEqual(system.calls, [`start ${thread.unit}`]);
-        assert.deepEqual(NodeFS.readdirSync(thread.directory), []);
-        assert.isFalse(yield* fs.exists(NodePath.join(baseDir, "vm", "threads")));
-      }).pipe(Effect.scoped, Effect.provide(NodeServices.layer)),
-  );
-
-  it.live.runIf(isLinux && hasKvm)(
-    "runs contained without the setup and subids, unless the setting or a jailed disk requires it",
-    () =>
-      Effect.gen(function* () {
-        const fs = yield* FileSystem.FileSystem;
-        const baseDir = yield* fs.makeTempDirectoryScoped({ prefix: "t3-vm-jailed-" });
+        const baseDir = yield* fs.makeTempDirectoryScoped({ prefix: "t3-vm-legacy-" });
         fakeImages(baseDir);
         fakeLauncher(baseDir, NO_SUBIDS);
-        const threadId = ThreadId.make("jailed-decision");
-        const thread = jailedThread(baseDir, threadId);
-        const start = Effect.fnUntraced(function* (requireJailer?: boolean) {
-          const system = fakeSystemUnits([], jailerHostIn(baseDir).stateRoot);
-          const scope = yield* Effect.acquireRelease(Scope.make(), (scope) =>
-            Scope.close(scope, Exit.void),
-          );
-          const runtime = yield* buildRuntime({
-            baseDir,
-            scope,
-            systemUnits: system.layer,
-            ...(requireJailer === undefined ? {} : { requireJailer }),
-          });
-          const error = bootFailure(yield* Effect.flip(runtime.ensure(threadId)));
-          return { error, calls: system.calls, availability: yield* runtime.availability };
-        });
-
-        const unjailed = yield* start();
-        assert.equal(unjailed.error?.stage, "disk");
-        assert.deepEqual(unjailed.calls, []);
-        assert.isTrue(yield* fs.exists(NodePath.join(baseDir, "vm", "threads", threadId)));
-        assert.deepEqual(unjailed.availability.jailer, {
-          status: "not-installed",
-          installCommand: "f10 vm install-jailer | sudo sh",
-        });
-        assert.equal(unjailed.availability.isolation?.level, "contained");
-        assert.equal(unjailed.availability.isolation?.reason, "subids-missing");
-
-        const required = yield* start(true);
-        assert.deepEqual(required.availability.isolation, {
-          reason: "jailer-required",
-          fixCommand: "f10 vm install-jailer | sudo sh",
-        });
-        assert.include(required.error?.message, "isn't installed");
-        assert.include(required.error?.message, "`f10 vm install-jailer | sudo sh`");
-        assert.deepEqual(required.calls, []);
-
-        // An install for another server version, and a thread whose disk already moved.
-        installFakeJailer(baseDir, "firecracker v0.0.0\nformat 0\n");
-        writeSlotMap(thread.map, { [thread.id]: 0 });
-        NodeFS.mkdirSync(thread.directory, { recursive: true });
-        NodeFS.writeFileSync(NodePath.join(thread.directory, "data.ext4"), "");
-        const moved = yield* start(false);
-        assert.include(moved.error?.message, "moved under Firecracker's jailer");
-        assert.include(moved.error?.message, "out of date");
-        assert.deepEqual(moved.calls, []);
-        assert.equal(moved.availability.jailer?.status, "outdated");
-      }).pipe(Effect.scoped, Effect.provide(NodeServices.layer)),
-  );
-
-  it.live.runIf(isLinux && hasKvm)(
-    "moves an unjailed VM's disk and layer under the jailer on its next start",
-    () =>
-      Effect.gen(function* () {
-        const fs = yield* FileSystem.FileSystem;
-        const baseDir = yield* fs.makeTempDirectoryScoped({ prefix: "t3-vm-jailed-" });
-        const root = installFakeJailer(baseDir);
-        fakeImages(baseDir);
-        const threadId = ThreadId.make("jailed-move");
-        const thread = jailedThread(baseDir, threadId);
-        const old = NodePath.join(baseDir, "vm", "threads", threadId);
-        const layerStore = NodePath.join(baseDir, "vm", "layers", "repo");
-        const layer = NodePath.join(layerStore, "1765000000000-abcdef.sqfs");
-        NodeFS.mkdirSync(NodePath.join(old, "hibernation"), { recursive: true });
-        NodeFS.mkdirSync(layerStore, { recursive: true });
-        NodeFS.writeFileSync(layer, "layer");
-        NodeFS.linkSync(layer, NodePath.join(old, "layer.sqfs"));
-        // Sparse, as data disks are: the copy must stay so.
-        NodeFS.writeFileSync(NodePath.join(old, "data.ext4"), "disk");
-        NodeFS.truncateSync(NodePath.join(old, "data.ext4"), 256 * 1024 ** 2);
-        NodeFS.writeFileSync(NodePath.join(old, "hibernation", "vmstate"), "state");
-
-        const system = fakeSystemUnits([], jailerHostIn(baseDir).stateRoot);
+        const threadId = ThreadId.make("legacy-copy");
+        const legacy = legacyJailedThread(baseDir, threadId, "slot");
+        const user = fakeUnits([]);
         const scope = yield* Effect.acquireRelease(Scope.make(), (scope) =>
           Scope.close(scope, Exit.void),
         );
         const runtime = yield* buildRuntime({
           baseDir,
           scope,
-          systemUnits: system.layer,
-          repository: () => Effect.succeed({ gitDirectory: "/repo/.git", branch: "main" }),
+          units: user.layer,
+          repository: () => Effect.succeed(LEGACY_REPOSITORY),
         });
+        const stateNow = runtime
+          .state(threadId)
+          .pipe(Stream.runHead, Effect.map(Option.getOrUndefined));
+        assert.deepEqual(yield* stateNow, { status: "stopped" });
+
+        const contained = bootFailure(yield* Effect.flip(runtime.ensure(threadId)));
+        assert.include(contained?.message, "This thread's VM runs isolated");
+        assert.isFalse(NodeFS.existsSync(NodePath.join(baseDir, "vm", "threads", threadId)));
+        assert.deepEqual(user.transients, []);
+
+        fakeLauncher(baseDir);
         // The fake manager fails the unit start that would launch Firecracker.
         const failed = yield* Effect.flip(runtime.ensure(threadId));
         assert.equal(bootFailure(failed)?.stage, "start");
-        assert.deepEqual(system.calls, [`start ${thread.unit}`, `start ${thread.unit}`]);
-
-        assert.isFalse(NodeFS.existsSync(old));
-        assert.equal(NodeFS.statSync(layer).nlink, 1);
-        const disk = NodeFS.statSync(NodePath.join(thread.directory, "data.ext4"));
+        const slot = NodePath.join(baseDir, "vm", "slots", "00000");
+        const disk = NodeFS.statSync(NodePath.join(slot, "data.ext4"));
         assert.equal(disk.size, 256 * 1024 ** 2);
         assert.isBelow(disk.blocks * 512, 1024 ** 2);
-        const movedLayer = NodeFS.statSync(NodePath.join(thread.directory, "layer.sqfs"));
-        assert.equal(movedLayer.nlink, 2);
-        assert.isFalse(NodeFS.existsSync(NodePath.join(thread.directory, "hibernation")));
-        // Jailed, the unit binds the directory in as `work`; only unjailed it links to itself.
-        assert.notInclude(NodeFS.readdirSync(thread.directory), "work");
-        // The boot files were copied into the jailed stores and linked from there.
-        assert.equal(NodeFS.readdirSync(NodePath.join(root, "images")).length, 2);
-        assert.equal(NodeFS.statSync(NodePath.join(thread.directory, "vmlinux")).nlink, 2);
-        assert.equal(NodeFS.readdirSync(NodePath.join(root, "agents")).length, 1);
-
-        const state = Option.getOrUndefined(yield* runtime.state(threadId).pipe(Stream.runHead));
+        assert.equal(disk.mode & 0o777, 0o600);
+        assert.isFalse(NodeFS.existsSync(NodePath.join(slot, "hibernation")));
+        // The layer is the T3 home store's now, and the old copy stays until uninstall-jailer.
+        const store = NodePath.join(baseDir, "vm", "layers");
+        const [layer] = NodeFS.readdirSync(store, { recursive: true, encoding: "utf8" }).filter(
+          (name) => name.endsWith(".sqfs"),
+        );
+        assert.equal(
+          NodeFS.statSync(NodePath.join(store, layer ?? "")).ino,
+          NodeFS.statSync(NodePath.join(slot, "layer.sqfs")).ino,
+        );
+        assert.isTrue(NodeFS.existsSync(legacy.disk));
+        assert.isTrue(NodeFS.existsSync(NodePath.join(legacy.directory, "hibernation", "vmstate")));
+        assert.equal(NodeFS.statSync(legacy.layer).nlink, 2);
+        const state = yield* stateNow;
         assert.equal(state?.status, "stopped");
-        assert.isTrue(state?.jailed);
+        assert.equal(state?.isolation, "isolated");
+
+        // Copied once: the next start finds the slot's disk, not the old one.
+        const before = NodeFS.statSync(NodePath.join(slot, "data.ext4")).ino;
+        assert.equal(bootFailure(yield* Effect.flip(runtime.ensure(threadId)))?.stage, "start");
+        assert.equal(NodeFS.statSync(NodePath.join(slot, "data.ext4")).ino, before);
       }).pipe(Effect.scoped, Effect.provide(NodeServices.layer)),
   );
 
-  it.live.runIf(isLinux)(
-    "empties a jailed VM's slot on Delete VM, has systemd remove it, and frees the slot",
-    () =>
-      Effect.gen(function* () {
-        const fs = yield* FileSystem.FileSystem;
-        const baseDir = yield* fs.makeTempDirectoryScoped({ prefix: "t3-vm-jailed-" });
-        const threadId = ThreadId.make("jailed-delete");
-        const thread = jailedThread(baseDir, threadId, 3);
-        writeSlotMap(thread.map, { [thread.id]: 3, other: 4 });
-        NodeFS.mkdirSync(NodePath.join(thread.directory, "run"), { recursive: true });
-        for (const file of ["data.ext4", "layer.sqfs", "serial.log"]) {
-          NodeFS.writeFileSync(NodePath.join(thread.directory, file), "");
-        }
-        const system = fakeSystemUnits([], jailerHostIn(baseDir).stateRoot);
-        const scope = yield* Effect.acquireRelease(Scope.make(), (scope) =>
-          Scope.close(scope, Exit.void),
-        );
-        const runtime = yield* buildRuntime({ baseDir, scope, systemUnits: system.layer });
-        const stateNow = runtime
-          .state(threadId)
-          .pipe(Stream.runHead, Effect.map(Option.getOrUndefined));
-        assert.deepEqual(yield* stateNow, { status: "stopped", jailed: true, isolation: "jailed" });
-
-        yield* runtime.delete(threadId);
-        assert.deepEqual(system.calls, [`clean ${thread.unit} state`]);
-        assert.isFalse(NodeFS.existsSync(thread.directory));
-        assert.deepEqual(JSON.parse(NodeFS.readFileSync(thread.map, "utf8")).slots, { other: 4 });
-        // The marker stays with the thread in the T3 home.
-        assert.deepEqual(yield* stateNow, { status: "absent", deleted: true });
-
-        yield* runtime.delete(threadId, { forget: true });
-        assert.deepEqual(yield* stateNow, { status: "absent" });
-        assert.equal(system.calls.length, 1);
-      }).pipe(Effect.scoped, Effect.provide(NodeServices.layer)),
-  );
-
-  it.live.runIf(isLinux && hasKvm)(
-    "moves a jailed VM from before slots into its slot, keeping its files' inodes and mtimes",
-    () =>
-      Effect.gen(function* () {
-        const fs = yield* FileSystem.FileSystem;
-        const baseDir = yield* fs.makeTempDirectoryScoped({ prefix: "t3-vm-jailed-" });
-        const root = installFakeJailer(baseDir);
-        fakeImages(baseDir);
-        const threadId = ThreadId.make("jailed-slot-move");
-        const thread = jailedThread(baseDir, threadId);
-        const layerStore = NodePath.join(root, "layers", "repo");
-        const layer = NodePath.join(layerStore, "1765000000000-abcdef.sqfs");
-        NodeFS.mkdirSync(layerStore, { recursive: true });
-        NodeFS.writeFileSync(layer, "layer");
-        NodeFS.mkdirSync(thread.beforeSlots, { recursive: true });
-        NodeFS.linkSync(layer, NodePath.join(thread.beforeSlots, "layer.sqfs"));
-        const disk = NodePath.join(thread.beforeSlots, "data.ext4");
-        NodeFS.writeFileSync(disk, "disk");
-        NodeFS.utimesSync(disk, 1_700_000_000, 1_700_000_000);
-        const before = NodeFS.statSync(disk);
-        // Its unit was named by VM id then, which no record may name any more.
-        NodeFS.writeFileSync(
-          NodePath.join(thread.beforeSlots, RECORD_FILE),
-          JSON.stringify({
-            version: 2,
-            stateDir: NodePath.join(baseDir, "userdata"),
-            owner: { pid: 999_999_999, startTime: "gone" },
-            unit: `f10-vm-${uid}@${thread.id}.service`,
-          }),
-        );
-
-        const system = fakeSystemUnits([], jailerHostIn(baseDir).stateRoot);
-        const scope = yield* Effect.acquireRelease(Scope.make(), (scope) =>
-          Scope.close(scope, Exit.void),
-        );
-        const runtime = yield* buildRuntime({ baseDir, scope, systemUnits: system.layer });
-        // Read where it is until it moves.
-        const stateNow = runtime
-          .state(threadId)
-          .pipe(Stream.runHead, Effect.map(Option.getOrUndefined));
-        assert.deepEqual(yield* stateNow, { status: "stopped", jailed: true, isolation: "jailed" });
-
-        // The fake manager fails the unit start that would launch Firecracker.
-        const failed = yield* Effect.flip(runtime.ensure(threadId));
-        assert.equal(bootFailure(failed)?.stage, "start");
-        // systemd made the slot's directory before anything moved into it.
-        assert.deepEqual(system.calls, [`start ${thread.unit}`, `start ${thread.unit}`]);
-        assert.deepEqual(NodeFS.readdirSync(thread.beforeSlots), []);
-        const after = NodeFS.statSync(NodePath.join(thread.directory, "data.ext4"));
-        assert.equal(after.ino, before.ino);
-        assert.equal(after.mtimeMs, before.mtimeMs);
-        assert.equal(NodeFS.statSync(layer).nlink, 2);
-        assert.deepEqual(JSON.parse(NodeFS.readFileSync(thread.map, "utf8")).slots, {
-          [thread.id]: 0,
-        });
-        const moved = yield* stateNow;
-        assert.equal(moved?.status, "stopped");
-        assert.isTrue(moved?.jailed);
-      }).pipe(Effect.scoped, Effect.provide(NodeServices.layer)),
-  );
-
-  it.live.runIf(isLinux)("stops jailed VMs a dead server left behind, in the system manager", () =>
+  it.live.runIf(isLinux)("hides a jailed VM's disk on Delete VM, and leaves it in place", () =>
     Effect.gen(function* () {
       const fs = yield* FileSystem.FileSystem;
-      const baseDir = yield* fs.makeTempDirectoryScoped({ prefix: "t3-vm-jailed-" });
-      const gone = { pid: 999_999_999, startTime: "gone" };
-      const unjailed = "f10-vm-00000000000000aa.service";
-      const jailed = jailedUnitName(uid, 11);
-      const slots = jailedSlots(jailerHostIn(baseDir).stateRoot, uid);
-      for (const [directory, unit] of [
-        [NodePath.join(baseDir, "vm", "threads", "unjailed"), unjailed],
-        [NodePath.join(slots, "00011"), jailed],
-      ] as const) {
-        NodeFS.mkdirSync(directory, { recursive: true });
-        yield* writeRecord(NodePath.join(directory, RECORD_FILE), {
-          version: 2,
-          stateDir: NodePath.join(baseDir, "userdata"),
-          owner: gone,
-          unit,
-        });
-      }
-      const user = fakeUnits([unjailed]);
-      const system = fakeSystemUnits([jailed], jailerHostIn(baseDir).stateRoot);
+      const baseDir = yield* fs.makeTempDirectoryScoped({ prefix: "t3-vm-legacy-" });
+      const threadId = ThreadId.make("legacy-delete");
+      const legacy = legacyJailedThread(baseDir, threadId, "threads");
       const scope = yield* Effect.acquireRelease(Scope.make(), (scope) =>
         Scope.close(scope, Exit.void),
       );
-      yield* buildRuntime({ baseDir, scope, units: user.layer, systemUnits: system.layer });
-      assert.deepEqual(user.stopped, [unjailed]);
-      assert.deepEqual(system.stopped, [jailed]);
-      assert.isFalse(NodeFS.existsSync(NodePath.join(slots, "00011", RECORD_FILE)));
+      const runtime = yield* buildRuntime({ baseDir, scope, units: fakeUnits([]).layer });
+      const stateNow = runtime
+        .state(threadId)
+        .pipe(Stream.runHead, Effect.map(Option.getOrUndefined));
+      assert.deepEqual(yield* stateNow, { status: "stopped" });
+
+      yield* runtime.delete(threadId);
+      assert.deepEqual(yield* stateNow, { status: "absent", deleted: true });
+      assert.isTrue(NodeFS.existsSync(legacy.disk));
     }).pipe(Effect.scoped, Effect.provide(NodeServices.layer)),
-  );
-
-  it.live.runIf(hasKvmAndImages && hostJailerInstalled)(
-    "boots, hibernates, restores and deletes a VM under the host's jailer",
-    () =>
-      Effect.gen(function* () {
-        const fs = yield* FileSystem.FileSystem;
-        const path = yield* Path.Path;
-        const baseDir = yield* fs.makeTempDirectoryScoped({ prefix: "t3-vm-host-jailer-" });
-        const hostEnv = { PATH: HOST_PATH, HOME: baseDir, GIT_CONFIG_NOSYSTEM: "1" };
-        const project = path.join(baseDir, "project");
-        for (const args of [
-          ["init", "-q", "-b", "main", project],
-          ["-C", project, "commit", "-q", "--allow-empty", "-m", "init"],
-        ]) {
-          const result = yield* runGit(
-            baseDir,
-            ["-c", "user.name=host", "-c", "user.email=host@example.com", ...args],
-            hostEnv,
-          );
-          assert.equal(result.exitCode, 0, result.stderr);
-        }
-        const threadId = ThreadId.make("vm-host-jailer-test");
-        const id = shortHash(`${path.join(baseDir, "userdata")}\0${threadId}`);
-        // The map is shared with the user's real T3 homes: the slot is whichever was free.
-        const slot = Effect.sync((): number | undefined => {
-          const map = path.join(jailedRoot(JAILED_STATE_ROOT, uid), JAILED_SLOT_MAP, "slots.json");
-          try {
-            return JSON.parse(NodeFS.readFileSync(map, "utf8")).slots[id];
-          } catch {
-            return undefined;
-          }
-        });
-        const directoryOf = (assigned: number) =>
-          path.join(jailedSlots(JAILED_STATE_ROOT, uid), formatSlot(assigned));
-        const start = Effect.gen(function* () {
-          const scope = yield* Effect.acquireRelease(Scope.make(), (scope) =>
-            Scope.close(scope, Exit.void),
-          );
-          const runtime = yield* buildRuntime({
-            baseDir,
-            scope,
-            hostJailer: true,
-            repository: () =>
-              Effect.succeed({ gitDirectory: path.join(project, ".git"), branch: "main" }),
-          });
-          return { scope, runtime, handle: yield* runtime.ensure(threadId) };
-        });
-
-        yield* Effect.gen(function* () {
-          const first = yield* start;
-          assert.deepEqual((yield* first.runtime.availability).jailer, { status: "jailed" });
-          const pid = yield* startDetached(first.handle, "sleep 9999");
-          yield* Scope.close(first.scope, Exit.void);
-          const assigned = yield* slot;
-          assert.isDefined(assigned);
-          const directory = directoryOf(assigned ?? 0);
-          assert.isTrue(yield* fs.exists(path.join(directory, "hibernation", "vmstate")));
-
-          const second = yield* start;
-          const found = yield* second.handle.exec({ command: ["pgrep", "-x", "-f", "sleep 9999"] });
-          assert.equal(found.stdout.trim(), pid);
-          yield* second.runtime.delete(threadId, { forget: true });
-          // systemd removes the emptied directory itself, after CleanUnit has returned.
-          const left = yield* fs.readDirectory(directory).pipe(Effect.orElseSucceed(() => []));
-          assert.deepEqual(left, []);
-          yield* Scope.close(second.scope, Exit.void);
-        }).pipe(
-          Effect.scoped,
-          // Whatever failed, the thread's unit and directory never outlive the test.
-          Effect.ensuring(
-            Effect.gen(function* () {
-              const assigned = yield* slot;
-              if (assigned === undefined) return;
-              const units = yield* SystemdUnits.SystemdSystemUnits;
-              const unit = jailedUnitName(uid, assigned);
-              const directory = directoryOf(assigned);
-              yield* units.stop(unit);
-              const names = yield* fs.readDirectory(directory);
-              yield* Effect.forEach(names, (name) =>
-                fs.remove(path.join(directory, name), { recursive: true }),
-              );
-              yield* units.clean(unit, ["state"]);
-            }).pipe(Effect.ignore, Effect.provide(SystemdUnits.layerSystem)),
-          ),
-        );
-      }).pipe(Effect.scoped, Effect.provide(NodeServices.layer)),
   );
 });
 
@@ -2045,9 +1647,6 @@ describe("FirecrackerVmRuntime isolation levels", () => {
 
         fakeLauncher(baseDir, { landlockAbi: 0 });
         assert.deepEqual(yield* isolation, { reason: "landlock-unavailable" });
-
-        installFakeJailer(baseDir);
-        assert.deepEqual(yield* isolation, { level: "jailed" });
       }).pipe(Effect.scoped, Effect.provide(NodeServices.layer)),
   );
 

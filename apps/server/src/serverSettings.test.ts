@@ -198,6 +198,21 @@ it.layer(Layer.mergeAll(NodeServices.layer, NodeCrypto.layer))("server settings"
     }).pipe(Effect.provide(layerServerSettings())),
   );
 
+  it.effect("reads the jailer requirement as the isolation one, unless that is set", () =>
+    Effect.gen(function* () {
+      const read = (vm: string) =>
+        Effect.gen(function* () {
+          const config = yield* ServerConfig.ServerConfig;
+          const fs = yield* FileSystem.FileSystem;
+          yield* fs.writeFileString(config.settingsPath, `{ "vm": ${vm} }`);
+          const service = yield* ServerSettingsModule.ServerSettingsService;
+          return (yield* service.getSettings).vm.vmRequireIsolation;
+        }).pipe(Effect.provide(layerServerSettings()));
+      assert.isFalse(yield* read(`{ "vmRequireJailer": false }`));
+      assert.isTrue(yield* read(`{ "vmRequireJailer": false, "vmRequireIsolation": true }`));
+    }),
+  );
+
   it.effect("stores no secret provider of an unloaded kind or with a config its kind rejects", () =>
     Effect.gen(function* () {
       const service = yield* ServerSettingsModule.ServerSettingsService;

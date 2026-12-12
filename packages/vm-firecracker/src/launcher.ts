@@ -15,12 +15,14 @@ import * as Stream from "effect/Stream";
 import { ChildProcess, ChildProcessSpawner } from "effect/process";
 
 import { PINNED_FILES } from "./guestImage.ts";
-import { JAILER_DIRECTORY } from "./jailer.ts";
 
 export const LAUNCHER = "f10-vm-launch";
 
+/** Root's folder for F10 Code's VM files, which `vm install-launcher` writes. */
+export const SYSTEM_VM_DIRECTORY = "/usr/libexec/f10-vm";
+
 /** Where a root install (Ubuntu's) puts it, under an AppArmor profile granting user namespaces. */
-export const SYSTEM_LAUNCHER = `${JAILER_DIRECTORY}/${LAUNCHER}`;
+export const SYSTEM_LAUNCHER = `${SYSTEM_VM_DIRECTORY}/${LAUNCHER}`;
 
 /** Where the root-installed launcher would be and who owns it; tests point it elsewhere. */
 export const VmLauncherHost = Context.Reference<{
@@ -227,13 +229,8 @@ export const freeSubidRange = (files: ReadonlyArray<string>) => {
 };
 
 export interface IsolationChoiceInput {
-  /** The jailer setup works and isn't ignored. */
-  readonly jailed: boolean;
-  /** Its install command, the fix while `vmRequireJailer` demands it. */
-  readonly installJailerCommand: string;
+  /** `vmRequireIsolation`: refuse anything below `isolated`. */
   readonly required: boolean;
-  /** `vmRequireJailer`'s strongest level once the jailer is ignored is `isolated`. */
-  readonly jailerIgnored: boolean;
   readonly probe: LauncherProbe | { readonly error: string } | undefined;
   /** Where the launcher was looked for, when it wasn't found. */
   readonly launcherSearched: string;
@@ -254,15 +251,11 @@ const refuse = (
 });
 
 /**
- * The strongest level a VM can start at now: `jailed` while the jailer works, then `isolated`
- * where user namespaces and a big enough subordinate range allow it, then `contained` only where
- * systemd sandboxes a user unit. `required` refuses anything below the strongest level there is.
+ * The strongest level a VM can start at now: `isolated` where user namespaces and a big enough
+ * subordinate range allow it, then `contained` only where systemd sandboxes a user unit.
+ * `required` refuses `contained`.
  */
 export const chooseIsolation = (input: IsolationChoiceInput): VmIsolation => {
-  if (input.jailed) return { level: "jailed" };
-  if (input.required && !input.jailerIgnored) {
-    return refuse("jailer-required", undefined, input.installJailerCommand);
-  }
   const probe = input.probe;
   if (probe === undefined) {
     return refuse("launcher-missing", `${input.launcherSearched} is missing.`);

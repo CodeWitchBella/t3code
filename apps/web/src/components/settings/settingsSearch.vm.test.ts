@@ -6,7 +6,7 @@ describe("searchSettings", () => {
   it("finds the VM settings by the titles shown on their pages", () => {
     for (const [title, id] of [
       ["VM isolation", "vm-isolation"],
-      ["Require the jailer", "vm-require-jailer"],
+      ["Require isolation", "vm-require-isolation"],
       ["VM threads only", "vm-threads-only"],
       ["Worktree means VM", "vm-worktree-means-vm"],
       ["Your Claude config in VMs", "vm-sync-user-config"],

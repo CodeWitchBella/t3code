@@ -5,7 +5,6 @@ import * as NodeFS from "node:fs";
 import { assert, describe, it } from "@effect/vitest";
 
 import { PINNED_FILES } from "./guestImage.ts";
-import { renderUninstallJailerScript } from "./jailerScript.ts";
 import {
   LAUNCHER_PATH,
   LAUNCHER_UNINSTALL_PATH,
@@ -42,12 +41,5 @@ describe("the launcher setup printed for sudo sh", () => {
       assert.isTrue(parses(script));
       assert.isTrue(parses(renderUninstallLauncherScript()));
     }
-  });
-
-  it("survives the jailer's uninstall, which shares its folder", () => {
-    const script = renderUninstallJailerScript({ name: "user", uid: 1000, gid: 1000 });
-    assert.notMatch(script, /rm -rf -- "\$libexec"/u);
-    assert.notInclude(script, "f10-vm-launch");
-    assert.include(script, '/usr/bin/rmdir -- "$libexec" 2>/dev/null || :');
   });
 });

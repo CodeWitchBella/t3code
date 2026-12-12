@@ -4,10 +4,10 @@
  * every uid, and newuidmap, newgidmap and setfacl. It saves its uninstall script beside the launcher.
  */
 import { PINNED_FILES } from "./guestImage.ts";
-import { JAILER_DIRECTORY } from "./jailer.ts";
+import { SYSTEM_VM_DIRECTORY } from "./launcher.ts";
 
-export const LAUNCHER_PATH = `${JAILER_DIRECTORY}/f10-vm-launch`;
-export const LAUNCHER_UNINSTALL_PATH = `${JAILER_DIRECTORY}/uninstall-launcher`;
+export const LAUNCHER_PATH = `${SYSTEM_VM_DIRECTORY}/f10-vm-launch`;
+export const LAUNCHER_UNINSTALL_PATH = `${SYSTEM_VM_DIRECTORY}/uninstall-launcher`;
 export const LAUNCHER_APPARMOR_PROFILE = "/etc/apparmor.d/f10-vm-launch";
 export const KVM_UDEV_RULE = "/etc/udev/rules.d/65-f10-vm-kvm.rules";
 
@@ -31,7 +31,11 @@ KERNEL=="kvm", GROUP="kvm", MODE="0666", OPTIONS+="static_node=kvm"
 /** Quoted, so the shell expands nothing in `content`. */
 const heredoc = (content: string) => `<<'F10_EOF'\n${content}F10_EOF`;
 
-/** Both scripts' fixed environment and checks; see `jailerScript.ts` for why it is in braces. */
+/**
+ * Both scripts' fixed environment and checks. The braces make the shell read all of it before
+ * running any of it: piped into `sudo sh`, a cut-off script runs nothing, and no command it runs
+ * can read the rest as its own input.
+ */
 const preamble = (command: string) => `{
 set -eu
 PATH=/usr/bin:/usr/sbin
@@ -112,12 +116,12 @@ fi
 /usr/bin/sha256sum --check --quiet --strict <<EOF
 ${launcher.sha256}  $work/f10-vm-launch
 EOF
-if [ -L ${JAILER_DIRECTORY} ] || { [ -e ${JAILER_DIRECTORY} ] && [ ! -d ${JAILER_DIRECTORY} ]; }; then
-  fail "${JAILER_DIRECTORY} is not a folder: move it away, then run this again."
+if [ -L ${SYSTEM_VM_DIRECTORY} ] || { [ -e ${SYSTEM_VM_DIRECTORY} ] && [ ! -d ${SYSTEM_VM_DIRECTORY} ]; }; then
+  fail "${SYSTEM_VM_DIRECTORY} is not a folder: move it away, then run this again."
 fi
-/usr/bin/install -d -o 0 -g 0 -m 0755 -- ${JAILER_DIRECTORY}
-/usr/bin/install -o 0 -g 0 -m 0755 -- "$work/f10-vm-launch" ${JAILER_DIRECTORY}/.f10-vm-launch.f10-new
-/usr/bin/mv -f -T -- ${JAILER_DIRECTORY}/.f10-vm-launch.f10-new ${LAUNCHER_PATH}
+/usr/bin/install -d -o 0 -g 0 -m 0755 -- ${SYSTEM_VM_DIRECTORY}
+/usr/bin/install -o 0 -g 0 -m 0755 -- "$work/f10-vm-launch" ${SYSTEM_VM_DIRECTORY}/.f10-vm-launch.f10-new
+/usr/bin/mv -f -T -- ${SYSTEM_VM_DIRECTORY}/.f10-vm-launch.f10-new ${LAUNCHER_PATH}
 put ${LAUNCHER_UNINSTALL_PATH} 0644 ${heredoc(renderUninstallLauncherScript())}
 
 # --- Its AppArmor profile, and /dev/kvm ----------------------------------------------------------
@@ -147,7 +151,7 @@ if [ -e ${LAUNCHER_APPARMOR_PROFILE} ]; then
   /usr/bin/rm -f -- ${LAUNCHER_APPARMOR_PROFILE}
 fi
 /usr/bin/rm -f -- ${LAUNCHER_PATH} ${LAUNCHER_UNINSTALL_PATH}
-/usr/bin/rmdir -- ${JAILER_DIRECTORY} 2>/dev/null || :
+/usr/bin/rmdir -- ${SYSTEM_VM_DIRECTORY} 2>/dev/null || :
 if [ -e ${KVM_UDEV_RULE} ]; then
   /usr/bin/rm -f -- ${KVM_UDEV_RULE}
   reload_kvm

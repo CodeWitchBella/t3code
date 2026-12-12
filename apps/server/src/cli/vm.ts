@@ -1,14 +1,12 @@
-// @effect-diagnostics nodeBuiltinImport:off - the scripts bake in this account's passwd entry, which they check against `id`; uninstall only checks a root-owned path exists.
-import * as NodeFS from "node:fs";
+// @effect-diagnostics nodeBuiltinImport:off - the uninstall script bakes in this account's passwd entry, which it checks against `id`.
 import * as NodeOS from "node:os";
 
 import { CLI_COMMAND } from "@t3tools/shared/distribution";
 import * as HostProcess from "@t3tools/shared/HostProcess";
 import {
   jailerScriptUser,
-  jailerUninstallPath,
-  renderInstallJailerScript,
-} from "@t3tools/vm-firecracker/jailer-script";
+  renderUninstallJailerScript,
+} from "@t3tools/vm-firecracker/legacy-jailer-script";
 import {
   renderInstallLauncherScript,
   renderUninstallLauncherScript,
@@ -34,9 +32,6 @@ const rootSetupCommand = Effect.fnUntraced(function* (subcommand: string) {
   return `${command.replace(/^t3 /u, `${CLI_COMMAND} `)}${PIPE}`;
 });
 
-/** How the server's user installs the jailer from a terminal on this host: only `sh` runs as root. */
-export const installJailerCommand = rootSetupCommand("install-jailer");
-
 /** How the server's user sets up isolated VMs where the host needs root for it (Ubuntu). */
 export const installLauncherCommand = rootSetupCommand("install-launcher");
 
@@ -58,45 +53,21 @@ const scriptUser = Effect.gen(function* () {
     return yield* new VmJailerScriptError({
       detail:
         info.uid === 0
-          ? "Run this as the user whose VMs it sets up, without sudo, and pipe what it prints into sudo sh."
-          : `The account ${info.username} (uid ${info.uid}, group ${info.gid}) can't have jailed VMs: its name has characters the setup refuses, or its group is root's.`,
+          ? "Run this as the user whose jailer setup it removes, without sudo, and pipe what it prints into sudo sh."
+          : `The account ${info.username} (uid ${info.uid}, group ${info.gid}) never had a jailer setup: its name has characters the setup refused, or its group is root's.`,
     });
   }
   return user;
 });
 
-const installJailer = Command.make("install-jailer").pipe(
+const uninstallJailer = Command.make("uninstall-jailer").pipe(
   Command.withDescription(
-    "Prints a script that sets up Firecracker's jailer for your VM threads, to read and pipe into `sudo sh`. Re-run it to update.",
+    "Prints a script that removes the Firecracker jailer setup older F10 Code installed, to read and pipe into `sudo sh -s -- --yes` (or `--keep-data`). Start each VM thread once first (send a message or open a terminal): that copies its disk out.",
   ),
   Command.withHandler(() =>
     scriptUser.pipe(
-      Effect.flatMap((user) => Console.log(renderInstallJailerScript(user).trimEnd())),
+      Effect.flatMap((user) => Console.log(renderUninstallJailerScript(user).trimEnd())),
     ),
-  ),
-);
-
-const uninstallJailer = Command.make("uninstall-jailer").pipe(
-  Command.withDescription(
-    "Shows how to remove your jailer setup with the uninstall script its install saved.",
-  ),
-  Command.withHandler(() =>
-    Effect.gen(function* () {
-      const user = yield* scriptUser;
-      const script = jailerUninstallPath(user.uid);
-      if (!NodeFS.existsSync(script)) {
-        return yield* new VmJailerScriptError({
-          detail: `${script} is missing: the jailer isn't installed for ${user.name}, or was installed by an older F10 Code. Install it with \`${yield* installJailerCommand}\`, which saves it.`,
-        });
-      }
-      return yield* Console.log(
-        [
-          `Read ${script}, then run it as root:`,
-          `  sudo sh ${script}`,
-          "It refuses while any jailed VM has a disk: add --yes to delete them, or --keep-data to keep them.",
-        ].join("\n"),
-      );
-    }),
   ),
 );
 
@@ -116,5 +87,5 @@ const uninstallLauncher = Command.make("uninstall-launcher").pipe(
 
 export const vmCommand = Command.make("vm").pipe(
   Command.withDescription("Set up how VM threads run on this host."),
-  Command.withSubcommands([installJailer, uninstallJailer, installLauncher, uninstallLauncher]),
+  Command.withSubcommands([uninstallJailer, installLauncher, uninstallLauncher]),
 );

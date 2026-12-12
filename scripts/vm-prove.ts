@@ -26,17 +26,7 @@ import * as HostProcess from "@t3tools/shared/HostProcess";
 import * as NetService from "@t3tools/shared/Net";
 import { vmFilesIn } from "@t3tools/vm-firecracker/firecracker";
 import { currentImageDirectory, GUEST_IMAGE_FILES } from "@t3tools/vm-firecracker/image";
-import {
-  JAILED_SLOT_MAP,
-  JAILED_STATE_ROOT,
-  jailedRoot,
-  jailedSlots,
-  formatSlot,
-  jailedUnitName,
-  readUidPrefix,
-  VM_WORK,
-  vmUidOf,
-} from "@t3tools/vm-firecracker/jailer";
+import { VM_WORK } from "@t3tools/vm-firecracker/layout";
 import {
   readRecord,
   reapOrphans,
@@ -617,34 +607,15 @@ const makeFixtures = Effect.fn("vmProve.makeFixtures")(function* (work: string) 
   return { project, origin, other, decoySecret, decoyCanary, otherCanary, git };
 });
 
-/**
- * Where the server's VM threads live: contained and isolated under its T3 home in the user
- * manager; jailed in the user's slots under `/var/lib`, shared by all their T3 homes, in the
- * system manager.
- */
+/** Where the server's VM threads live: contained and isolated, under its T3 home. */
 const vmHomes = Effect.fn("vmProve.vmHomes")(function* (base: string) {
   const path = yield* Path.Path;
-  const uid = yield* HostProcess.UserId;
-  const homes = [
-    {
-      threads: path.join(base, "vm", "threads"),
-      units: yield* SystemdUnits.SystemdUnits,
-      pattern: "f10-vm-*",
-    },
-    {
-      threads: path.join(base, "vm", "slots"),
-      units: yield* SystemdUnits.SystemdUnits,
-      pattern: "f10-vm-*",
-    },
-  ];
-  if (uid !== undefined) {
-    homes.push({
-      threads: jailedSlots(JAILED_STATE_ROOT, uid),
-      units: yield* SystemdUnits.SystemdSystemUnits,
-      pattern: `f10-vm-${uid}@*.service`,
-    });
-  }
-  return homes;
+  const units = yield* SystemdUnits.SystemdUnits;
+  return [path.join(base, "vm", "threads"), path.join(base, "vm", "slots")].map((threads) => ({
+    threads,
+    units,
+    pattern: "f10-vm-*",
+  }));
 });
 
 /** The VM units this run's server recorded, read with the runtime's own record format. */
@@ -656,7 +627,6 @@ const readVmRecords = Effect.fn("vmProve.readVmRecords")(function* (base: string
     const directories = yield* fs.readDirectory(home.threads).pipe(Effect.orElseSucceed(() => []));
     for (const directory of directories) {
       const record = yield* readRecord(path.join(home.threads, directory, RECORD_FILE));
-      // The jailed root is shared with the user's other T3 homes, the installed app's among them.
       if (Option.isSome(record) && record.value.stateDir.startsWith(`${base}${path.sep}`)) {
         records.push({ ...record.value, directory: path.join(home.threads, directory) });
       }
@@ -678,81 +648,6 @@ const reapVms = Effect.fn("vmProve.reapVms")(function* (base: string) {
     });
   }
 });
-
-/**
- * Jailed thread directories outlive the temporary T3 home: empty each as the user, then have
- * systemd remove it, as deleting a thread does.
- */
-const removeJailedThreads = Effect.fn("vmProve.removeJailedThreads")(function* (
-  records: ReadonlyArray<{ readonly unit: string; readonly directory: string }>,
-) {
-  const fs = yield* FileSystem.FileSystem;
-  const path = yield* Path.Path;
-  const units = yield* SystemdUnits.SystemdSystemUnits;
-  for (const record of records.filter((record) => record.unit.includes("@"))) {
-    const names = yield* fs.readDirectory(record.directory).pipe(Effect.orElseSucceed(() => []));
-    yield* Effect.forEach(names, (name) =>
-      fs.remove(path.join(record.directory, name), { recursive: true, force: true }),
-    ).pipe(Effect.ignore);
-    yield* units.clean(record.unit, ["state"]).pipe(Effect.ignore);
-  }
-  yield* freeSlots(records.map((record) => record.directory)).pipe(Effect.ignore);
-});
-
-const SlotMap = Schema.fromJsonString(
-  Schema.Struct({ version: Schema.Literal(1), slots: Schema.Record(Schema.String, Schema.Number) }),
-);
-const decodeSlotMap = Schema.decodeUnknownEffect(SlotMap);
-const encodeSlotMap = Schema.encodeEffect(SlotMap);
-
-/**
- * Gives back the slots whose directories are gone, as Delete VM does: the user's slot map lives
- * on after the temporary T3 home. Under the runtime's lock and file names (`vmSlots.ts`).
- */
-const freeSlots = Effect.fn("vmProve.freeSlots")(function* (directories: ReadonlyArray<string>) {
-  const fs = yield* FileSystem.FileSystem;
-  const path = yield* Path.Path;
-  const uid = yield* HostProcess.UserId;
-  if (uid === undefined) return;
-  const gone = new Set<number>();
-  for (const directory of directories) {
-    const name = path.basename(directory);
-    if (!/^[0-9]{5}$/u.test(name)) continue;
-    if (!(yield* fs.exists(directory).pipe(Effect.orElseSucceed(() => true)))) {
-      gone.add(Number(name));
-    }
-  }
-  if (gone.size === 0) return;
-  const mapDirectory = path.join(jailedRoot(JAILED_STATE_ROOT, uid), JAILED_SLOT_MAP);
-  const holder = yield* (yield* ChildProcessSpawner.ChildProcessSpawner).spawn(
-    ChildProcess.make(
-      "flock",
-      [
-        "-o",
-        "-w",
-        "10",
-        path.join(mapDirectory, "slots.lock"),
-        "/bin/sh",
-        "-c",
-        "echo locked && exec cat",
-      ],
-      { env: { PATH: "/usr/bin:/bin" }, extendEnv: false },
-    ),
-  );
-  const first = yield* holder.stdout.pipe(Stream.decodeText(), Stream.runHead);
-  if (!Option.getOrElse(first, () => "").startsWith("locked")) return;
-  const mapFile = path.join(mapDirectory, "slots.json");
-  const map = yield* decodeSlotMap(yield* fs.readFileString(mapFile));
-  const kept = Object.entries(map.slots).filter(([, slot]) => !gone.has(slot));
-  if (kept.length === Object.keys(map.slots).length) return;
-  const pending = `${mapFile}.${process.pid}.pending`;
-  yield* fs.writeFileString(
-    pending,
-    yield* encodeSlotMap({ version: 1, slots: Object.fromEntries(kept) }),
-    { mode: 0o600 },
-  );
-  yield* fs.rename(pending, mapFile);
-}, Effect.scoped);
 
 const VmConfig = Schema.fromJsonString(
   Schema.Struct({
@@ -853,334 +748,7 @@ const rootMount = (mountinfo: string) =>
 const mountPoints = (mountinfo: string) =>
   mountinfo.split("\n").flatMap((line) => line.split(" ")[4] ?? []);
 
-const slotOf = (unit: string) => Number(/@([0-9]{5})\.service$/u.exec(unit)?.[1] ?? Number.NaN);
 const isSlotName = (name: string) => /^[0-9]{5}$/u.test(name);
-
-/**
- * Jailed only, from the host: Firecracker runs as its slot's own uid in its jail, sandboxed, in
- * no network namespace of ours, and reaches only its own slot's files. `holdFirst` keeps the first
- * VM running for these checks (waking it if it went idle); `secondVm` starts a second, which must
- * run as another uid and stay out of reach.
- */
-const proveJail = Effect.fn("vmProve.proveJail")(function* (input: {
-  readonly base: string;
-  readonly holdFirst: Effect.Effect<void, { readonly message: string }, Scope.Scope>;
-  readonly secondVm: Effect.Effect<void, { readonly message: string }, Scope.Scope>;
-}) {
-  const fs = yield* FileSystem.FileSystem;
-  const path = yield* Path.Path;
-  const P = "9 jail";
-  const jailedRecords = readVmRecords(input.base).pipe(
-    Effect.map((records) => records.filter((record) => record.unit.includes("@"))),
-  );
-  const uid = yield* HostProcess.UserId;
-  if ((yield* jailedRecords).length === 0 || uid === undefined) {
-    return [
-      {
-        probe: P,
-        name: "The VM runs jailed",
-        status: "skip",
-        detail: "it runs unjailed: no jailer setup",
-      } satisfies Check,
-    ];
-  }
-  yield* input.holdFirst;
-  const [record] = yield* jailedRecords;
-  // The second VM stays up, in this scope, until the checks are done.
-  yield* Console.log("  starting a second VM thread for the checks between two VMs");
-  const secondFailure = yield* input.secondVm.pipe(
-    Effect.as(undefined),
-    Effect.catch((error) => Effect.succeed(error.message)),
-  );
-  if (record === undefined) {
-    return [check(P, "The VM runs jailed", false, "its record went away while it was held")];
-  }
-  const units = yield* SystemdUnits.SystemdSystemUnits;
-  const prefix = Option.getOrUndefined(yield* readUidPrefix(uid));
-  const read = (file: string) => fs.readFileString(file).pipe(Effect.orElseSucceed(() => ""));
-  const field = (text: string, name: string) =>
-    // `[ \t]`, not `\s`: an empty field such as `Groups:` must not run into the next line.
-    new RegExp(`^${name}:[ \\t]*(.*)$`, "mu").exec(text)?.[1]?.trim() ?? "";
-  const ids = (text: string, name: string) =>
-    field(text, name)
-      .split(/\s+/u)
-      .filter((id) => id !== "");
-  const inspect = Effect.fnUntraced(function* (vm: {
-    readonly unit: string;
-    readonly directory: string;
-  }) {
-    const pid = (yield* units.read(vm.unit))?.mainPid ?? 0;
-    const status = yield* read(`/proc/${pid}/status`);
-    const slot = slotOf(vm.unit);
-    const expected = prefix === undefined ? undefined : vmUidOf(prefix, slot);
-    const uids = ids(status, "Uid");
-    const gids = ids(status, "Gid");
-    const groups = field(status, "Groups");
-    return {
-      ...vm,
-      pid,
-      status,
-      vmUid: Number(uids[0] ?? Number.NaN),
-      // Real, effective, saved and filesystem ids all one value: the slot's in the user's block.
-      ownUid:
-        pid > 1 &&
-        field(status, "Name") === "firecracker" &&
-        expected !== undefined &&
-        expected !== uid &&
-        uids.length === 4 &&
-        gids.length === 4 &&
-        [...uids, ...gids].every((id) => id === String(expected)) &&
-        groups === "",
-      describe:
-        `${vm.unit}: MainPID ${pid}, ${field(status, "Name") || "(gone)"}, ` +
-        `Uid ${uids.join(" ") || "(unreadable)"}, Gid ${gids.join(" ") || "(unreadable)"}, ` +
-        `Groups ${groups || "(none)"}; slot ${Number.isNaN(slot) ? "(none)" : slot} → uid ${expected ?? "(no prefix in the registry)"}`,
-    };
-  });
-  const first = yield* inspect(record);
-  const { pid, status } = first;
-  const tasks = yield* fs.readDirectory(`/proc/${pid}/task`).pipe(Effect.orElseSucceed(() => []));
-  const sandboxed = yield* Effect.forEach(tasks, (task) =>
-    read(`/proc/${pid}/task/${task}/status`).pipe(
-      Effect.map(
-        (text) =>
-          `${field(text, "Name")} NoNewPrivs ${field(text, "NoNewPrivs")} Seccomp ${field(text, "Seccomp")}`,
-      ),
-    ),
-  );
-  // Firecracker runs as another uid, so its /proc root is closed to us; its mountinfo is not.
-  const vmMounts = yield* read(`/proc/${pid}/mountinfo`);
-  const vmRoot = rootMount(vmMounts);
-  const hostRoot = rootMount(yield* read("/proc/self/mountinfo"));
-  const jailRoot = `/firecracker/${formatSlot(slotOf(record.unit))}/root`;
-  // A host listener the VM's process would see if it shared our network namespace.
-  const name = `t3-vm-prove-${yield* randomId}`;
-  const listener = yield* NodeSocketServer.make({ path: `\0${name}` });
-  yield* listener.run(() => Effect.void).pipe(Effect.forkScoped);
-  const hostUnix = yield* read("/proc/self/net/unix");
-  const vmUnix = yield* read(`/proc/${pid}/net/unix`);
-
-  const secondRecord =
-    secondFailure === undefined
-      ? (yield* jailedRecords).find((other) => other.unit !== record.unit)
-      : undefined;
-  const second = secondRecord === undefined ? undefined : yield* inspect(secondRecord);
-  const noSecond = secondFailure ?? "the second VM thread's record was not found";
-
-  const vmUid = first.vmUid;
-  const vmIds = { uid: vmUid, gids: [vmUid] };
-  const knownUid = Number.isInteger(vmUid) && vmUid !== uid;
-
-  // Firecracker opens a drive's new file at once when a running VM's drive is patched; a
-  // read-only drive is opened read-only, the least a VM needs of another file.
-  const apiSocket = path.join(record.directory, "run", "api.sock");
-  const drives = yield* firecrackerApi(apiSocket, "GET", "/vm/config").pipe(
-    Effect.flatMap((answer) => decodeVmConfig(answer.body)),
-    Effect.map((config) => config.drives ?? []),
-    Effect.catch((error) => Effect.succeed(`GET /vm/config failed: ${error.message}`)),
-  );
-  const drive =
-    typeof drives === "string"
-      ? undefined
-      : drives.find(
-          (drive) =>
-            drive.is_read_only === true &&
-            !drive.is_root_device &&
-            typeof drive.path_on_host === "string",
-        );
-  const noDrive =
-    typeof drives === "string"
-      ? drives
-      : `Firecracker's /vm/config names no read-only data drive: ${
-          drives
-            .map(
-              (drive) =>
-                `${drive.drive_id} (${drive.is_root_device ? "root" : "data"}, read-only ${String(drive.is_read_only)}, ${drive.path_on_host ?? "no path"})`,
-            )
-            .join(", ") || "no drives"
-        }`;
-  const mapDirectory = path.join(jailedRoot(JAILED_STATE_ROOT, uid), JAILED_SLOT_MAP);
-  const tryOpen = Effect.fnUntraced(
-    function* (source: string) {
-      if (drive === undefined || typeof drive.path_on_host !== "string") {
-        return { denied: false, detail: noDrive };
-      }
-      const original = drive.path_on_host;
-      const linkName = `.vm-prove-${yield* randomId}`;
-      const link = path.join(record.directory, linkName);
-      yield* fs.link(source, link);
-      yield* Effect.addFinalizer(() => fs.remove(link, { force: true }).pipe(Effect.ignore));
-      const target = path.join(path.dirname(original), linkName);
-      const route = `/drives/${drive.drive_id}`;
-      const answer = yield* firecrackerApi(apiSocket, "PATCH", route, {
-        drive_id: drive.drive_id,
-        path_on_host: target,
-      });
-      const opened = answer.status >= 200 && answer.status < 300;
-      const restored = opened
-        ? yield* firecrackerApi(apiSocket, "PATCH", route, {
-            drive_id: drive.drive_id,
-            path_on_host: original,
-          }).pipe(
-            Effect.map((back) => `; put ${original} back: HTTP ${back.status}`),
-            Effect.catch((error) =>
-              Effect.succeed(`; could not put ${original} back: ${error.message}`),
-            ),
-          )
-        : "";
-      return {
-        // EACCES as Firecracker reports it; any other refusal proves nothing about access.
-        denied: !opened && /os error 13\b/u.test(answer.body),
-        detail: `PATCH ${route} to ${target}: HTTP ${answer.status} ${answer.body || "(no body)"}${restored}`,
-      };
-    },
-    Effect.scoped,
-    Effect.catch((error) =>
-      Effect.succeed({ denied: false, detail: `could not try: ${error.message}` }),
-    ),
-  );
-  const decoy = path.join(mapDirectory, `.vm-prove-decoy-${yield* randomId}`);
-  const decoyOpen = yield* Effect.gen(function* () {
-    yield* Effect.addFinalizer(() => fs.remove(decoy, { force: true }).pipe(Effect.ignore));
-    // A whole sector, so a drive could take it; 0600 also under any umask.
-    yield* fs.writeFileString(decoy, "vm:prove decoy\n".padEnd(512, "\n"), { mode: 0o600 });
-    yield* fs.chmod(decoy, 0o600);
-    return yield* tryOpen(decoy);
-  }).pipe(
-    Effect.catch((error) =>
-      Effect.succeed({ denied: false, detail: `could not make the decoy: ${error.message}` }),
-    ),
-  );
-  const otherDisk =
-    second === undefined ? undefined : yield* tryOpen(path.join(second.directory, "data.ext4"));
-
-  const slotsDirectory = jailedSlots(JAILED_STATE_ROOT, uid);
-  const otherSlots = (yield* fs.readDirectory(slotsDirectory).pipe(Effect.orElseSucceed(() => [])))
-    .filter((slot) => isSlotName(slot) && Number(slot) !== slotOf(record.unit))
-    .map((slot) => path.join(slotsDirectory, slot));
-  const home = yield* HostProcess.HomeDirectory;
-  const outOfReach = yield* Effect.filter(
-    [...otherSlots.flatMap((slot) => [slot, path.join(slot, "data.ext4")]), home],
-    (file) => fs.exists(file).pipe(Effect.orElseSucceed(() => true)),
-  );
-  const runDirectory = path.join(record.directory, "run");
-  const recordFile = path.join(record.directory, RECORD_FILE);
-  const acls = yield* readAcls([...outOfReach, runDirectory, recordFile]);
-  const accessOf = (file: string) => {
-    const acl = acls.get(file);
-    return acl === undefined ? "unreadable" : aclAccess(acl, vmIds);
-  };
-  const reached = outOfReach.filter((file) => accessOf(file) !== "---");
-  const sockets = yield* Effect.forEach(["api.sock", "v.sock"], (socket) =>
-    fs.lstat(path.join(runDirectory, socket)).pipe(
-      Effect.option,
-      Effect.map((info) => ({
-        socket,
-        ok:
-          Option.isSome(info) &&
-          info.value.type === "Socket" &&
-          Option.getOrUndefined(info.value.uid) === vmUid &&
-          (info.value.mode & 0o007) === 0,
-        detail: Option.match(info, {
-          onNone: () => `${socket} missing`,
-          onSome: (found) =>
-            `${socket} ${found.type}, uid ${Option.getOrElse(found.uid, () => "?")}, mode ${(found.mode & 0o777).toString(8)}`,
-        }),
-      })),
-    ),
-  );
-  const runAccess = accessOf(runDirectory);
-  const recordAccess = accessOf(recordFile);
-
-  return [
-    check(
-      P,
-      "Firecracker runs as its slot's own uid and gid, not the user's, with no groups",
-      first.ownUid,
-      `${first.describe}; the user is ${uid}`,
-    ),
-    check(
-      P,
-      "It holds no capabilities, though the jailer ran as root",
-      pid > 1 && ["CapPrm", "CapEff", "CapAmb"].every((name) => /^0+$/u.test(field(status, name))),
-      ["CapPrm", "CapEff", "CapAmb", "CapBnd"]
-        .map((name) => `${name} ${field(status, name) || "(unreadable)"}`)
-        .join(", "),
-    ),
-    check(
-      P,
-      "Two running VMs run as two different uids",
-      second !== undefined && first.ownUid && second.ownUid && first.vmUid !== second.vmUid,
-      second === undefined ? `no second VM: ${noSecond}` : `${first.describe}; ${second.describe}`,
-    ),
-    check(
-      P,
-      "Its uid can't open a user-only file linked into its own slot directory",
-      knownUid && decoyOpen.denied,
-      `a 0600 decoy of uid ${uid} from ${JAILED_SLOT_MAP}/ as uid ${vmUid}: ${decoyOpen.detail}`,
-    ),
-    otherDisk === undefined
-      ? ({
-          probe: P,
-          name: "Its uid can't open another VM's disk linked into its own slot directory",
-          status: "skip",
-          detail: `no second VM: ${noSecond}`,
-        } satisfies Check)
-      : check(
-          P,
-          "Its uid can't open another VM's disk linked into its own slot directory",
-          knownUid && otherDisk.denied,
-          `${second?.directory ?? ""}/data.ext4 as uid ${vmUid}: ${otherDisk.detail}`,
-        ),
-    check(
-      P,
-      "By their ACLs, its uid gets nothing on other slots, their disks, or the user's home",
-      knownUid && outOfReach.includes(home) && reached.length === 0,
-      reached.length === 0
-        ? `uid ${vmUid} (gid ${vmUid}, no groups) gets --- on ${otherSlots.length} other slot directories with their disks, and ${home}`
-        : reached.map((file) => `${file}: ${accessOf(file)}`).join("; "),
-    ),
-    check(
-      P,
-      "api.sock and v.sock are sockets of its uid, with nothing for others",
-      knownUid && sockets.every((socket) => socket.ok),
-      sockets.map((socket) => socket.detail).join("; "),
-    ),
-    check(
-      P,
-      "With the guest running, its uid can't write run/, and gets nothing on its record",
-      knownUid && runAccess !== "unreadable" && !runAccess.includes("w") && recordAccess === "---",
-      `uid ${vmUid}: run/ ${runAccess}, ${RECORD_FILE} ${recordAccess}`,
-    ),
-    vmRoot === undefined
-      ? ({
-          probe: P,
-          name: "Its root is the jail, not the host's",
-          status: "skip",
-          detail: `its mountinfo is unreadable or has no root mount (MainPID ${pid})`,
-        } satisfies Check)
-      : check(
-          P,
-          "Its root is the jail, not the host's",
-          vmRoot.type === "tmpfs" &&
-            vmRoot.root === jailRoot &&
-            `${vmRoot.device} ${vmRoot.root}` !== `${hostRoot?.device} ${hostRoot?.root}`,
-          `its / is ${vmRoot.type} ${vmRoot.device} at ${vmRoot.root} (the jail is ${jailRoot} on the unit's tmpfs); the host's is ${hostRoot === undefined ? "unreadable" : `${hostRoot.type} ${hostRoot.device} at ${hostRoot.root}`}; its mount points: ${mountPoints(vmMounts).join(", ")}`,
-        ),
-    check(
-      P,
-      "Every thread has no_new_privs and a seccomp filter",
-      sandboxed.length > 0 && sandboxed.every((line) => line.endsWith("NoNewPrivs 1 Seccomp 2")),
-      sandboxed.join("; ") || "no threads readable",
-    ),
-    check(
-      P,
-      "It shares no network namespace, so no abstract socket, with the host",
-      hostUnix.includes(`@${name}`) && vmUnix !== "" && !vmUnix.includes(`@${name}`),
-      `host listener ${hostUnix.includes(`@${name}`) ? "seen" : "not seen"} by us, ${vmUnix === "" ? "VM's socket table unreadable" : vmUnix.includes(`@${name}`) ? "seen" : "not seen"} by the VM's process`,
-    ),
-  ];
-}, Effect.scoped);
 
 /** The processes under `root` (its pid included), by pid, with their names, from /proc. */
 const descendants = Effect.fn("vmProve.descendants")(function* (root: number) {
@@ -1242,10 +810,9 @@ const withAclEntry = Effect.fn("vmProve.withAclEntry")(function* <A, E, R>(
 }, Effect.scoped);
 
 /**
- * Isolated only, from the host: Firecracker runs as its slot's own subordinate uid, from the top
- * half of the user's range, with no groups or capabilities, in a user namespace that maps it
- * alone, under Landlock, and none of the user's own sockets or home is in its reach. `holdFirst`
- * and `secondVm` as for `proveJail`.
+ * Isolated only: Firecracker runs as its slot's own subuid, with no groups or capabilities, under
+ * Landlock, out of reach of the user's sockets and home. `holdFirst` keeps the first VM running
+ * (waking it if idle); `secondVm` starts a second, which must run as another uid, out of reach.
  */
 const proveIsolated = Effect.fn("vmProve.proveIsolated")(function* (input: {
   readonly base: string;
@@ -1266,7 +833,7 @@ const proveIsolated = Effect.fn("vmProve.proveIsolated")(function* (input: {
         probe: P,
         name: "The VM runs isolated",
         status: "skip",
-        detail: "it doesn't run isolated: pass --ignore-jailer on a host with the jailer",
+        detail: "it doesn't run isolated on this host",
       } satisfies Check,
     ];
   }
@@ -1660,7 +1227,7 @@ const proveIsolated = Effect.fn("vmProve.proveIsolated")(function* (input: {
 /**
  * After the server stopped its VMs: no slot directory whose unit is stopped, this run's included,
  * nor any file in it the VM's uid was granted, keeps an ACL entry naming a uid. An empty mask
- * stays, by design. Jailed slots are the user's, isolated ones this run's T3 home's.
+ * stays, by design.
  */
 const proveStoppedSlots = Effect.fn("vmProve.proveStoppedSlots")(function* (
   base: string,
@@ -1672,12 +1239,6 @@ const proveStoppedSlots = Effect.fn("vmProve.proveStoppedSlots")(function* (
   if (uid === undefined) return [];
   const isolatedSlots = path.join(base, "vm", "slots");
   const groups = [
-    {
-      probe: "9 jail",
-      slots: jailedSlots(JAILED_STATE_ROOT, uid),
-      units: yield* SystemdUnits.SystemdSystemUnits,
-      unitOf: (slot: string) => jailedUnitName(uid, Number(slot)),
-    },
     {
       probe: "10 isolated",
       slots: isolatedSlots,
@@ -1736,10 +1297,7 @@ const proveStoppedSlots = Effect.fn("vmProve.proveStoppedSlots")(function* (
   return checks;
 });
 
-const startServer = Effect.fn("vmProve.startServer")(function* (
-  base: string,
-  ignoreJailer: boolean,
-) {
+const startServer = Effect.fn("vmProve.startServer")(function* (base: string) {
   const path = yield* Path.Path;
   const env = yield* HostProcess.Environment;
   const home = yield* HostProcess.HomeDirectory;
@@ -1754,7 +1312,6 @@ const startServer = Effect.fn("vmProve.startServer")(function* (
     LANG: env.LANG,
     XDG_RUNTIME_DIR: env.XDG_RUNTIME_DIR,
     T3CODE_AUTO_BOOTSTRAP_PROJECT_FROM_CWD: "0",
-    ...(ignoreJailer ? { T3CODE_VM_IGNORE_JAILER: "1" } : {}),
   };
   const cli = (args: ReadonlyArray<string>) =>
     exec(node, ["apps/server/src/bin.ts", ...args, "--base-dir", base], {
@@ -2825,7 +2382,6 @@ const prove = Effect.fn("vmProve.prove")(function* (options: {
   readonly claudeInstance: string;
   readonly model: string;
   readonly images: Option.Option<string>;
-  readonly ignoreJailer: boolean;
 }) {
   const fs = yield* FileSystem.FileSystem;
   const path = yield* Path.Path;
@@ -2871,7 +2427,7 @@ const prove = Effect.fn("vmProve.prove")(function* (options: {
 
   // Registered before the server starts, so it runs after the server stopped on every exit.
   yield* Effect.addFinalizer(() => reapVms(base).pipe(Effect.ignore));
-  const server = yield* startServer(base, options.ignoreJailer);
+  const server = yield* startServer(base);
   const checks: Array<Check> = [];
   const started = yield* Effect.scoped(
     Effect.gen(function* () {
@@ -3086,8 +2642,8 @@ const prove = Effect.fn("vmProve.prove")(function* (options: {
           yield* Effect.addFinalizer(() => secondTerminal.close.pipe(Effect.ignore));
         }),
       };
-      // Each skips unless the VM runs at its level.
-      checks.push(...(yield* proveJail(twoVms)), ...(yield* proveIsolated(twoVms)));
+      // Skips unless the VM runs isolated.
+      checks.push(...(yield* proveIsolated(twoVms)));
       yield* Console.log("Turn finished; probing from the guest through the VM terminal...");
 
       const terminal = yield* openTerminal(client, threadId, fixtures.project);
@@ -3191,17 +2747,15 @@ const prove = Effect.fn("vmProve.prove")(function* (options: {
     .kill({ killSignal: "SIGTERM", forceKillAfter: "30 seconds" })
     .pipe(Effect.ignore);
   const stopped = yield* Clock.currentTimeMillis;
-  const userUnits = yield* SystemdUnits.SystemdUnits;
-  const systemUnits = yield* SystemdUnits.SystemdSystemUnits;
+  const units = yield* SystemdUnits.SystemdUnits;
   const survivors = (yield* Effect.forEach(records, (record) =>
-    (record.unit.includes("@") ? systemUnits : userUnits).read(record.unit).pipe(
+    units.read(record.unit).pipe(
       Effect.map((state) => state !== undefined),
       Effect.orElseSucceed(() => true),
     ),
   )).filter(Boolean).length;
   yield* reapVms(base).pipe(Effect.ignore);
   checks.push(...(yield* proveStoppedSlots(base, records)));
-  yield* removeJailedThreads(records);
   checks.push(
     check(
       "7 cleanup",
@@ -3238,12 +2792,6 @@ const command = Command.make(
     model: Flag.String("model").pipe(
       Flag.withDescription("Model for the one real Claude turn."),
       Flag.withDefault("claude-haiku-4-5"),
-    ),
-    ignoreJailer: Flag.Boolean("ignore-jailer").pipe(
-      Flag.withDescription(
-        "Have the server run VMs as if the jailer weren't installed, to prove the isolated level on a host that has it.",
-      ),
-      Flag.withDefault(false),
     ),
     images: Flag.String("images").pipe(
       Flag.withDescription(
@@ -3284,12 +2832,7 @@ const command = Command.make(
 
 if (import.meta.main) {
   Command.run(command, { version: "0.0.0" }).pipe(
-    Effect.provide([
-      NodeServices.layer,
-      NetService.layer,
-      SystemdUnits.layer("user"),
-      SystemdUnits.layerSystem,
-    ]),
+    Effect.provide([NodeServices.layer, NetService.layer, SystemdUnits.layer]),
     NodeRuntime.runMain,
   );
 }

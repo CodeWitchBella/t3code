@@ -21,7 +21,7 @@ export const KEPT_IMAGE_FOLDERS = 2;
 const FOLDER_NAME = /^[0-9a-f]{64}$/u;
 const REMOVING_PREFIX = ".removing-";
 const FLAT_ASIDE = `${REMOVING_PREFIX}flat`;
-// Thread directories hard-link these, or jailed, copies of them (Firecracker runs by path), so
+// Thread directories hard-link these (Firecracker runs by path), so
 // their link counts are the folder's reference count, as in the layer store.
 const LINKED_FILES = ["rootfs.ext4", "vmlinux"] as const;
 // Servers from before image folders keep their one image in `vm/images` itself.
@@ -47,8 +47,6 @@ export const markImageUsed = Effect.fn("imageFolders.markUsed")(function* (direc
  */
 export const sweepImageFolders = Effect.fn("imageFolders.sweep")(function* (input: {
   readonly root: string;
-  /** Whether a thread links a copy of `file` elsewhere, such as the jailed root's store. */
-  readonly copyLinked: (file: string) => Effect.Effect<boolean>;
 }) {
   const { root } = input;
   const fs = yield* FileSystem.FileSystem;
@@ -78,7 +76,7 @@ export const sweepImageFolders = Effect.fn("imageFolders.sweep")(function* (inpu
         Effect.map((info) => Option.getOrUndefined(info.nlink) ?? 1n),
         Effect.orElseSucceed(() => 1n),
       );
-      if (links > 1n || (yield* input.copyLinked(file))) return true;
+      if (links > 1n) return true;
     }
     return false;
   });

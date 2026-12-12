@@ -12,6 +12,7 @@ import { render } from "../../../test/render";
 import type { EnvironmentPresentation } from "../../state/environments";
 
 const environmentId = EnvironmentId.make("vm-host");
+const FIX_COMMAND = 'sudo usermod --add-subuids 100000-165535 --add-subgids 100000-165535 "$USER"';
 const config = Schema.decodeSync(ServerConfig)({
   environment: {
     environmentId,
@@ -39,10 +40,11 @@ const config = Schema.decodeSync(ServerConfig)({
     otlpTracesEnabled: false,
     otlpMetricsEnabled: false,
   },
-  settings: { vm: { vmRequireJailer: true } },
+  settings: { vm: { vmRequireIsolation: true } },
   vmAvailability: {
     available: true,
-    jailer: { status: "not-installed", installCommand: "f10 vm install-jailer | sudo sh" },
+    // Required, a host without subids refuses every VM.
+    isolation: { reason: "subids-missing", fixCommand: FIX_COMMAND },
   },
 });
 const environments: EnvironmentPresentation[] = [
@@ -99,7 +101,7 @@ vi.mock(import("../../state/use-atom-command"), async (original) => ({
 import { SettingsScopeProvider } from "./SettingsScopeContext";
 import { VmThreadsSettingsPanel } from "./VmIsolationSettings";
 
-it("asks before letting VMs run without the jailer, and shows how to install it", async () => {
+it("asks before letting VMs run contained, and shows how to isolate them", async () => {
   state.updateSettings.mockReset();
   state.updateSettings.mockResolvedValue(AsyncResult.success(config.settings));
   await using screen = await render(
@@ -109,12 +111,10 @@ it("asks before letting VMs run without the jailer, and shows how to install it"
   );
 
   await expect
-    .element(screen.getByText("VMs can't start until it's installed.", { exact: false }))
+    .element(screen.getByText("VMs can't start on this server.", { exact: false }))
     .toBeVisible();
-  await expect
-    .element(screen.getByText("f10 vm install-jailer | sudo sh", { exact: false }))
-    .toBeVisible();
-  const toggle = screen.getByRole("switch", { name: "Require the jailer for VMs" });
+  await expect.element(screen.getByText(FIX_COMMAND, { exact: false })).toBeVisible();
+  const toggle = screen.getByRole("switch", { name: "Require isolation for VMs" });
   await expect.element(toggle).toBeChecked();
 
   await userEvent.click(toggle);
@@ -123,12 +123,12 @@ it("asks before letting VMs run without the jailer, and shows how to install it"
   expect(state.updateSettings).not.toHaveBeenCalled();
 
   await userEvent.click(toggle);
-  await screen.getByRole("button", { name: "Allow VMs without the jailer" }).click();
+  await screen.getByRole("button", { name: "Allow contained VMs" }).click();
   await vi.waitFor(() =>
     expect(state.updateSettings).toHaveBeenCalledWith(
       expect.objectContaining({
         environmentId,
-        input: { patch: { vm: { vmRequireJailer: false } } },
+        input: { patch: { vm: { vmRequireIsolation: false } } },
       }),
     ),
   );

@@ -1,8 +1,7 @@
 /**
- * VM processes as systemd units, over systemd's D-Bus API: the user manager on its private socket
- * (unjailed VMs, no bus daemon involved) or the system manager on the system bus (jailed VMs).
- * Exits are reported from systemd's signals, since `CollectMode=inactive-or-failed` unloads a unit
- * the moment it stops and a later read finds nothing.
+ * VM processes as systemd units, over systemd's D-Bus API: the user manager on its private socket,
+ * no bus daemon involved. Exits are reported from systemd's signals, since
+ * `CollectMode=inactive-or-failed` unloads a unit the moment it stops and a later read finds nothing.
  */
 import * as NodeNet from "node:net";
 
@@ -20,7 +19,6 @@ import * as Duration from "effect/Duration";
 import * as Effect from "effect/Effect";
 import * as FileSystem from "effect/FileSystem";
 import * as Layer from "effect/Layer";
-import * as Option from "effect/Option";
 import * as Queue from "effect/Queue";
 import * as Schedule from "effect/Schedule";
 import * as Schema from "effect/Schema";
@@ -28,7 +26,7 @@ import * as Scope from "effect/Scope";
 import * as Semaphore from "effect/Semaphore";
 import * as Stream from "effect/Stream";
 
-import type { UnitSandbox } from "./jailer.ts";
+import type { UnitSandbox } from "./vmLayout.ts";
 
 const SYSTEMD = "org.freedesktop.systemd1";
 const MANAGER_PATH = "/org/freedesktop/systemd1";
@@ -36,33 +34,25 @@ const MANAGER = "org.freedesktop.systemd1.Manager";
 const UNIT = "org.freedesktop.systemd1.Unit";
 const SERVICE = "org.freedesktop.systemd1.Service";
 const PROPERTIES = "org.freedesktop.DBus.Properties";
-const BUS_DRIVER = "org.freedesktop.DBus";
-const SYSTEM_BUS_SOCKET = "/run/dbus/system_bus_socket";
 const NO_SUCH_UNIT = "org.freedesktop.systemd1.NoSuchUnit";
 const UNKNOWN_OBJECT = "org.freedesktop.DBus.Error.UnknownObject";
 // A call in flight when the socket closes never settles in the library, and systemd answers in
 // milliseconds, so a call this slow is treated as lost.
 const CALL_TIMEOUT = Duration.seconds(10);
-const CLEAN_TIMEOUT = Duration.seconds(60);
 // Covers a user manager re-exec (`daemon-reexec`), which closes the socket for a moment.
 const RECONNECT = Schedule.exponential("50 millis");
 const RECONNECT_ATTEMPTS = 8;
 
-export type SystemdManager = "user" | "system";
-
-const Manager = Schema.Literals(["user", "system"]);
-
 export class SystemdConnectError extends Schema.TaggedError<SystemdConnectError>()(
   "SystemdConnectError",
-  { manager: Manager, cause: Schema.Defect() },
+  { cause: Schema.Defect() },
 ) {
   override get message(): string {
-    return `Could not reach the systemd ${this.manager} manager.`;
+    return "Could not reach the systemd user manager.";
   }
 }
 
 export class SystemdCallError extends Schema.TaggedError<SystemdCallError>()("SystemdCallError", {
-  manager: Manager,
   method: Schema.String,
   unit: Schema.optional(Schema.String),
   /** The D-Bus error name, such as `org.freedesktop.DBus.Error.AccessDenied`; none for a timeout or a closed connection. */
@@ -77,7 +67,6 @@ export class SystemdCallError extends Schema.TaggedError<SystemdCallError>()("Sy
 }
 
 export class SystemdJobError extends Schema.TaggedError<SystemdJobError>()("SystemdJobError", {
-  manager: Manager,
   method: Schema.String,
   unit: Schema.String,
   /** systemd's job result: `failed`, `canceled`, `timeout`, `dependency` or `skipped`. */
@@ -141,17 +130,12 @@ const sandboxProperty = ([name, value]: [string, UnitSandbox[string]]): [string,
   return [name, new Variant("as", [...value])];
 };
 
-export type CleanTarget = "state" | "runtime" | "cache" | "logs" | "configuration" | "all";
-
 export interface SystemdUnitsShape {
-  readonly manager: SystemdManager;
   /** Starts `name` (a `.service`) and waits for its start job. It unloads once it stops. */
   readonly startTransient: (
     name: string,
     unit: TransientUnit,
   ) => Effect.Effect<void, SystemdUnitError>;
-  /** Starts an existing unit, such as a template instance, and waits for its start job. */
-  readonly start: (name: string) => Effect.Effect<void, SystemdUnitError>;
   /**
    * Stops the unit; a unit that isn't loaded counts as stopped. Pass `wait: false` while the
    * server itself is stopping: its stop job would queue behind the server's own unit, so it then
@@ -160,11 +144,6 @@ export interface SystemdUnitsShape {
   readonly stop: (
     name: string,
     options?: { readonly wait?: boolean },
-  ) => Effect.Effect<void, SystemdUnitError>;
-  /** Removes the unit's directories (`StateDirectory=` for `state`); the unit must be stopped. */
-  readonly clean: (
-    name: string,
-    what: ReadonlyArray<CleanTarget>,
   ) => Effect.Effect<void, SystemdUnitError>;
   /** Loaded units whose names match a glob, such as `f10-vm-*`. */
   readonly list: (
@@ -189,22 +168,15 @@ export interface SystemdUnitsShape {
   >;
 }
 
-/** The user manager's units: unjailed VMs. */
+/** The user manager's units: the VMs. */
 export class SystemdUnits extends Context.Service<SystemdUnits, SystemdUnitsShape>()(
   "@t3tools/vm-firecracker/systemdUnits",
 ) {}
 
-/** The system manager's units: jailed VMs, which polkit lets the user drive. */
-export class SystemdSystemUnits extends Context.Service<SystemdSystemUnits, SystemdUnitsShape>()(
-  "@t3tools/vm-firecracker/systemdUnits/SystemdSystemUnits",
-) {}
-
-/** The socket a manager is reached on; undefined when the user manager's can't be named. */
-export const managerSocket = (
-  manager: SystemdManager,
-  environment: { readonly XDG_RUNTIME_DIR?: string | undefined },
-): string | undefined => {
-  if (manager === "system") return SYSTEM_BUS_SOCKET;
+/** The user manager's private socket; undefined when it can't be named. */
+export const managerSocket = (environment: {
+  readonly XDG_RUNTIME_DIR?: string | undefined;
+}): string | undefined => {
   const runtimeDir = environment.XDG_RUNTIME_DIR;
   return runtimeDir === undefined || !runtimeDir.startsWith("/")
     ? undefined
@@ -341,17 +313,17 @@ interface JobEnd {
   readonly result: string;
 }
 
-const make = Effect.fn("SystemdUnits.make")(function* (manager: SystemdManager) {
+const make = Effect.fn("SystemdUnits.make")(function* () {
   const environment = yield* HostProcess.Environment;
   const watchers = new Map<string, Set<Watcher>>();
   const jobWaiters = new Map<string, Set<Queue.Queue<JobEnd>>>();
   const connectLock = Semaphore.makeUnsafe(1);
   let current: Connection | undefined;
 
-  const connectError = (cause: unknown) => new SystemdConnectError({ manager, cause });
+  const connectError = (cause: unknown) => new SystemdConnectError({ cause });
 
   const busAddress = (): string | undefined => {
-    const socket = managerSocket(manager, environment);
+    const socket = managerSocket(environment);
     return socket === undefined ? undefined : `unix:path=${socket}`;
   };
 
@@ -404,7 +376,6 @@ const make = Effect.fn("SystemdUnits.make")(function* (manager: SystemdManager) 
   ): Effect.Effect<ReadonlyArray<unknown>, SystemdCallError> => {
     const failure = (cause: unknown) =>
       new SystemdCallError({
-        manager,
         method,
         unit: request.unit,
         dbusError: cause instanceof DBusError ? cause.type : undefined,
@@ -475,43 +446,14 @@ const make = Effect.fn("SystemdUnits.make")(function* (manager: SystemdManager) 
     });
     transport.on("end", connection.close);
     transport.on("close", connection.close);
-    // On the system bus any client may send us a signal; only systemd's count.
-    let sender: string | undefined;
     bus.on("message", (message: Message) => {
-      if (sender !== undefined && message.sender !== sender) return;
       const signal = decodeSignal(message);
       if (signal !== undefined) dispatch(signal);
     });
 
-    const setup = Effect.gen(function* () {
-      if (manager === "system") {
-        const driver = {
-          destination: BUS_DRIVER,
-          path: "/org/freedesktop/DBus",
-          interface: BUS_DRIVER,
-        };
-        const [owner] = yield* callOn(connection, "GetNameOwner", {
-          ...driver,
-          signature: "s",
-          body: [SYSTEMD],
-        });
-        if (typeof owner !== "string")
-          return yield* connectError(new Error("No owner for systemd"));
-        sender = owner;
-        for (const rule of [
-          `type='signal',sender='${SYSTEMD}',interface='${MANAGER}'`,
-          `type='signal',sender='${SYSTEMD}',interface='${PROPERTIES}',member='PropertiesChanged'`,
-        ]) {
-          yield* callOn(connection, "AddMatch", { ...driver, signature: "s", body: [rule] });
-        }
-      }
-      // Required on the bus; systemd sends every signal to the private socket regardless.
-      yield* callOn(connection, "Subscribe", {});
-    });
-    yield* setup.pipe(
-      Effect.mapError((error) =>
-        error._tag === "SystemdConnectError" ? error : connectError(error),
-      ),
+    // systemd sends every signal to the private socket regardless; a bus would need it.
+    yield* callOn(connection, "Subscribe", {}).pipe(
+      Effect.mapError(connectError),
       Effect.tapError(() => Effect.sync(connection.close)),
     );
     return connection;
@@ -563,7 +505,7 @@ const make = Effect.fn("SystemdUnits.make")(function* (manager: SystemdManager) 
     const [job] = yield* callOn(opened, method, { ...request, unit });
     const lost = Effect.tryPromise({
       try: () => opened.closed,
-      catch: (cause) => new SystemdCallError({ manager, method, unit, cause }),
+      catch: (cause) => new SystemdCallError({ method, unit, cause }),
     });
     const result = yield* Effect.raceFirst(
       Queue.take(ends).pipe(
@@ -572,7 +514,7 @@ const make = Effect.fn("SystemdUnits.make")(function* (manager: SystemdManager) 
       ),
       lost,
     );
-    if (result !== "done") return yield* new SystemdJobError({ manager, method, unit, result });
+    if (result !== "done") return yield* new SystemdJobError({ method, unit, result });
   }, Effect.scoped);
 
   const startTransient = Effect.fn("SystemdUnits.startTransient")(function* (
@@ -601,11 +543,6 @@ const make = Effect.fn("SystemdUnits.make")(function* (manager: SystemdManager) 
       signature: "ssa(sv)a(sa(sv))",
       body: [name, "fail", properties, []],
     });
-  });
-
-  const start = Effect.fn("SystemdUnits.start")(function* (name: string) {
-    yield* Effect.annotateCurrentSpan({ unit: name });
-    yield* runJob("StartUnit", name, { signature: "ss", body: [name, "replace"] });
   });
 
   const stop = Effect.fn("SystemdUnits.stop")(function* (
@@ -701,50 +638,13 @@ const make = Effect.fn("SystemdUnits.make")(function* (manager: SystemdManager) 
     );
   });
 
-  // systemd replies once its removal starts; the unit is `maintenance` until the removal ends.
-  const clean = Effect.fn("SystemdUnits.clean")(function* (
-    name: string,
-    what: ReadonlyArray<CleanTarget>,
-  ) {
-    yield* Effect.annotateCurrentSpan({ unit: name });
-    const events = yield* watch(name);
-    yield* call("CleanUnit", { signature: "sas", body: [name, [...what]], unit: name });
-    const cleaning = read(name).pipe(Effect.map((state) => state?.activeState === "maintenance"));
-    if (!(yield* cleaning)) return;
-    // Any other event is confirmed by a read: one queued before the clean began says nothing.
-    const ended = yield* events.pipe(
-      Stream.filter(
-        (event) => event._tag !== "Changed" || event.state.activeState !== "maintenance",
-      ),
-      Stream.mapEffect((event) =>
-        event._tag === "Removed" ? Effect.succeed(true) : Effect.map(cleaning, (still) => !still),
-      ),
-      Stream.filter((done) => done),
-      Stream.runHead,
-      Effect.timeoutOption(CLEAN_TIMEOUT),
-    );
-    if (Option.isNone(ended)) {
-      return yield* new SystemdJobError({
-        manager,
-        method: "CleanUnit",
-        unit: name,
-        result: "timeout",
-      });
-    }
-  }, Effect.scoped);
-
   return {
-    manager,
     startTransient,
-    start,
     stop,
-    clean,
     list,
     read,
     watch,
   } satisfies SystemdUnitsShape;
 });
 
-export const layer = (manager: SystemdManager) => Layer.effect(SystemdUnits, make(manager));
-
-export const layerSystem = Layer.effect(SystemdSystemUnits, make("system"));
+export const layer = Layer.effect(SystemdUnits, make());

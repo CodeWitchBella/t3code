@@ -18,8 +18,8 @@ const ProcessIdentity = Schema.Struct({
 });
 type ProcessIdentity = typeof ProcessIdentity.Type;
 
-// `f10-vm-<id>.service` in the user manager, `f10-vm-<uid>@<slot>.service` jailed in the system's.
-const UNIT_NAME = /^f10-vm-(?:([0-9a-f]{16})|\d+@([0-9]{5}))\.service$/u;
+// `f10-vm-<id>.service` in the user manager.
+const UNIT_NAME = /^f10-vm-([0-9a-f]{16})\.service$/u;
 
 /** Only names the runtime gives, so a record on disk can never name another unit to stop. */
 const VmUnitName = Schema.String.check(Schema.isPattern(UNIT_NAME));
@@ -38,7 +38,7 @@ const encodeRecord = Schema.encodeEffect(RecordJson);
 
 export const RECORD_FILE = "firecracker.pid.json";
 
-/** `<id>` is 16 hex digits, which the jailer also takes as a VM id. */
+/** `<id>` is the VM id, 16 hex digits. */
 export const vmUnitName = (id: string) => `f10-vm-${id}.service`;
 
 /** Where the host reaches VMs' sockets: short, since a unix socket path must fit in 107 bytes. */
@@ -51,10 +51,10 @@ export const vmRuntimeRoot = Effect.gen(function* () {
     : `/tmp/t3vm-${(yield* HostProcess.UserId) ?? "user"}`;
 });
 
-/** The link in `runtimeRoot` to a unit's socket directory, named by its VM id or slot. */
+/** The link in `runtimeRoot` to a unit's socket directory, named by its VM id. */
 export const vmRuntimeLink = (runtimeRoot: string, unit: string, path: Path.Path) => {
   const match = UNIT_NAME.exec(unit);
-  return path.join(runtimeRoot, match?.[1] ?? match?.[2] ?? unit);
+  return path.join(runtimeRoot, match?.[1] ?? unit);
 };
 
 /** `<boot id>:<start time>`, or undefined when the process is gone or a zombie. */
@@ -81,7 +81,7 @@ export const writeRecord = Effect.fn("VmRuntime.writeRecord")(function* (
 ) {
   const fs = yield* FileSystem.FileSystem;
   const pending = `${file}.pending`;
-  // Owner only: a jailed VM's uid enters the directory, and must not read who runs it.
+  // Owner only: an isolated VM's uid enters the directory, and must not read who runs it.
   yield* fs.writeFileString(pending, yield* encodeRecord(record).pipe(Effect.orDie), {
     mode: 0o600,
   });

@@ -10,7 +10,7 @@ import * as FileSystem from "effect/FileSystem";
 import * as Layer from "effect/Layer";
 import * as Stream from "effect/Stream";
 
-import { VM_UNIT_SANDBOX } from "./jailer.ts";
+import { VM_UNIT_SANDBOX } from "./vmLayout.ts";
 import * as SystemdUnits from "./systemdUnits.ts";
 
 const signal = (fields: {
@@ -152,7 +152,7 @@ describe("the user manager", () => {
       assert.strictEqual(failed?.execMainStatus, 3);
 
       const stopped = `${prefix}-stop.service`;
-      // With the unjailed VM's sandbox, so systemd rejects any property sent with the wrong type.
+      // With the contained VM's sandbox, so systemd rejects any property sent with the wrong type.
       yield* units.startTransient(stopped, {
         ...unit(stopped, ["/bin/sleep", "30"]),
         sandbox: {
@@ -190,9 +190,6 @@ describe("the user manager", () => {
       yield* removal(endedEvents).pipe(Effect.timeout("5 seconds"));
       assert.strictEqual(yield* units.read(ended), undefined);
       yield* units.stop(ended, { wait: false });
-    }).pipe(
-      Effect.scoped,
-      Effect.provide(Layer.mergeAll(SystemdUnits.layer("user"), NodeServices.layer)),
-    ),
+    }).pipe(Effect.scoped, Effect.provide(Layer.mergeAll(SystemdUnits.layer, NodeServices.layer))),
   );
 });

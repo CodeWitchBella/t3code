@@ -260,7 +260,7 @@ export class UserConfigDriveError extends Schema.TaggedError<UserConfigDriveErro
 }
 
 export const makeUserConfigDrives = Effect.fnUntraced(function* (options: {
-  /** `<T3 home>/vm/claude`, beside the Claude drives, so jailed VMs copy both into one store. */
+  /** `<T3 home>/vm/claude`, beside the Claude drives. */
   readonly directory: string;
   readonly searchPath: string | undefined;
 }) {

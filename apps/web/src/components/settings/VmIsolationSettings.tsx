@@ -29,7 +29,6 @@ import { Button } from "../ui/button";
 import {
   resolveVmImageStatus,
   resolveVmIsolation,
-  resolveVmJailerStatus,
   resolveVmUnavailableReason,
 } from "../vmIsolation.logic";
 import { IntegerSettingField } from "./IntegerSettingField";
@@ -120,86 +119,47 @@ function VmNumberRow({
 type OfferedEnvironment = ReturnType<typeof useSettingsScope>["connectedEnvironments"][number];
 
 /**
- * Each server's jailer setup and the switch that keeps VMs from starting without it. Turning it on
- * is allowed without a setup: VM starts then fail with the install command until it's installed.
+ * The switch that keeps VMs from starting below `isolated`. Turning it on is allowed on any host:
+ * VM starts then fail with the isolation section's fix until the host can run them isolated.
  */
-function VmRequireJailerRow({ offered }: { offered: ReadonlyArray<OfferedEnvironment> }) {
+function VmRequireIsolationRow({ offered }: { offered: ReadonlyArray<OfferedEnvironment> }) {
   const gt = useGT();
-  const m = useMessages();
   const setting = useSearchableSetting();
-  const required = useScopedSettings((settings) => settings.vm.vmRequireJailer === true);
+  const required = useScopedSettings((settings) => settings.vm.vmRequireIsolation === true);
   const updateVmSettings = useUpdateVmSettings();
   const [confirmingOff, setConfirmingOff] = useState(false);
-  const statuses = offered.flatMap((environment) => {
-    const jailer = environment.serverConfig?.vmAvailability?.jailer;
-    return jailer === undefined
-      ? []
-      : [
-          {
-            environmentId: environment.environmentId,
-            label: environment.label,
-            ...resolveVmJailerStatus(jailer, required, m),
-          },
-        ];
-  });
-  // Servers that predate the jailer have no such setting.
-  if (statuses.length === 0) return null;
+  // Servers that predate isolation levels have no such setting.
+  if (!offered.some((environment) => environment.serverConfig?.vmAvailability?.isolation)) {
+    return null;
+  }
   return (
     <SettingsRow
-      {...setting("vm-require-jailer")}
+      {...setting("vm-require-isolation")}
       serverScoped
       settingKeys={["vm"]}
       writeScope={AuthProvidersManageScope}
-      description={gt`VMs never start without Firecracker's jailer, which confines each one to its own folder with no host network. Turns on by itself once the jailer is installed. While it's on and the jailer isn't installed, every VM start fails.`}
-      status={
-        <ul className="space-y-2">
-          {statuses.map((status) => (
-            <li key={status.environmentId} className="space-y-1.5">
-              <div className="flex items-start gap-1.5">
-                {status.jailed ? (
-                  <ShieldCheckIcon aria-hidden className="mt-0.5 size-3.5 shrink-0 text-success" />
-                ) : status.blocking ? (
-                  <CircleAlertIcon aria-hidden className="mt-0.5 size-3.5 shrink-0 text-warning" />
-                ) : (
-                  <InfoIcon
-                    aria-hidden
-                    className="mt-0.5 size-3.5 shrink-0 text-muted-foreground"
-                  />
-                )}
-                <span className="min-w-0 break-words">
-                  {statuses.length > 1 ? `${status.label}: ` : null}
-                  {status.message} {status.consequence}
-                </span>
-              </div>
-              {status.installCommand === null ? null : (
-                <CommandBlock command={status.installCommand} />
-              )}
-            </li>
-          ))}
-        </ul>
-      }
+      description={gt`VMs never run contained, as your user: each runs isolated, as a user ID of its own. Turns on by itself once VMs can run isolated. While it's on and they can't, every VM start fails.`}
       control={
         <>
           <ScopedSwitch
             settingKeys={["vm"]}
             checked={required}
             onCheckedChange={(checked) =>
-              checked ? updateVmSettings({ vmRequireJailer: true }) : setConfirmingOff(true)
+              checked ? updateVmSettings({ vmRequireIsolation: true }) : setConfirmingOff(true)
             }
-            aria-label={gt`Require the jailer for VMs`}
+            aria-label={gt`Require isolation for VMs`}
           />
           <AlertDialog open={confirmingOff} onOpenChange={setConfirmingOff}>
             <AlertDialogPopup>
               <AlertDialogHeader>
                 <AlertDialogTitle>
-                  <T>Let VMs run without the jailer?</T>
+                  <T>Let VMs run contained?</T>
                 </AlertDialogTitle>
                 <AlertDialogDescription>
                   <T>
-                    While the jailer is installed, VMs still run under it. If it's missing or out of
-                    date, VMs then start without it instead of failing: Firecracker runs as your
-                    user, with your files and network in reach, and only its seccomp filter stands
-                    between them and a guest that escapes the VM.
+                    While the host can isolate VMs, they still run isolated. If it can't, new VMs
+                    then start contained instead of failing: Firecracker runs as your user, and only
+                    its sandbox stands between your files and a guest that escapes the VM.
                   </T>
                 </AlertDialogDescription>
               </AlertDialogHeader>
@@ -211,10 +171,10 @@ function VmRequireJailerRow({ offered }: { offered: ReadonlyArray<OfferedEnviron
                   variant="destructive"
                   onClick={() => {
                     setConfirmingOff(false);
-                    void updateVmSettings({ vmRequireJailer: false });
+                    void updateVmSettings({ vmRequireIsolation: false });
                   }}
                 >
-                  <T>Allow VMs without the jailer</T>
+                  <T>Allow contained VMs</T>
                 </Button>
               </AlertDialogFooter>
             </AlertDialogPopup>
@@ -368,7 +328,7 @@ function VmIsolationSection({ offered }: { offered: ReadonlyArray<OfferedEnviron
           </ul>
         }
       />
-      <VmRequireJailerRow offered={offered} />
+      <VmRequireIsolationRow offered={offered} />
       <SettingsRow
         {...setting("vm-threads-only")}
         serverScoped

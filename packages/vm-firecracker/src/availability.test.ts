@@ -35,7 +35,7 @@ const setup = Effect.gen(function* () {
     },
     missingGuestAgent?: { readonly detail?: string },
     buildsMissingImage = false,
-    slotted = false,
+    isolated = false,
   ) =>
     probeHost({
       imageDirectory: images,
@@ -44,7 +44,7 @@ const setup = Effect.gen(function* () {
       missingGuestAgent: Effect.succeed(missingGuestAgent),
       buildsMissingImage,
       userManagerSocket: userManager,
-      slotted,
+      isolated,
     }).pipe(
       Effect.map((probe) => probe.availability),
       Effect.provideService(HostProcess.Platform, host.platform),
@@ -110,7 +110,7 @@ describe("VM availability", () => {
         detail: path.join(images, "firecracker"),
       });
       yield* fs.chmod(path.join(images, "firecracker"), 0o755);
-      // Only jailed VMs get ACLs.
+      // Only isolated VMs get ACLs.
       assert.deepEqual(yield* probe(kvm, linux, undefined, false, true), {
         available: false,
         reason: "host-tool-missing",

@@ -1,5 +1,5 @@
 /**
- * What a jailed VM's own uid may use. Every file in its slot directory stays the user's; while the
+ * What an isolated VM's own uid may use. Every file in its slot directory stays the user's; while the
  * VM runs, POSIX ACL entries name its uid on exactly its own disk, logs, snapshot files and socket
  * directory, and are stripped again once it stops. Node has no ACL API, so each step is one
  * `setfacl --restore` of the whole set, which also fixes the files' modes.
@@ -24,7 +24,7 @@ export class VmAccessError extends Schema.TaggedError<VmAccessError>()("VmAccess
       return `${this.socket} is not a socket the VM's own uid bound.`;
     }
     const exit = this.exitCode === undefined ? "" : ` (exit code ${this.exitCode})`;
-    return `Could not set a jailed VM's file access (${this.step})${exit}.`;
+    return `Could not set an isolated VM's file access (${this.step})${exit}.`;
   }
 }
 

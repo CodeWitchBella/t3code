@@ -332,12 +332,12 @@ const SETTINGS_SEARCH_ITEMS = [
     ],
   },
   {
-    id: "vm-require-jailer",
-    title: msg("Require the jailer"),
+    id: "vm-require-isolation",
+    title: msg("Require isolation"),
     to: "/settings/vm-threads",
     vmIsolationOnly: true,
     searchTerms: [
-      msg("firecracker jailer chroot namespace hardening install sudo security escape unjailed"),
+      msg("isolated contained subuid user namespace landlock hardening security escape refuse"),
     ],
   },
   {
