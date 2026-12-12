@@ -52,19 +52,11 @@ const mirrored = <Pin extends Omit<PinnedFile, "url">>(
   return { ...pin, mirror, url: mirroredUrl(mirror) };
 };
 
-/** Must match `firecrackerVersion` in nix/flake.nix, which builds both Firecracker pins. */
-export const FIRECRACKER_VERSION = "v1.18.0";
-
 export const PINNED_FILES = {
   // Static musl builds, as upstream's release binaries are, built reproducibly by nix/flake.nix.
   firecracker: mirrored(
     { nix: "firecracker" },
     { sha256: "b5e83763da0b7b2844c125617e05008a1786e5211a381565196573248b73a2d7", mode: 0o755 },
-  ),
-  /** Installed only by the jailer setup's script, never into the VM image folder. */
-  jailer: mirrored(
-    { nix: "jailer" },
-    { sha256: "b073a7fcd58cfd967418e4f7873e39892bf20d591940a396df0959f94de98263", mode: 0o755 },
   ),
   /**
    * Starts a rootless VM: maps it a uid of the user's own, jails it with the bwrap below and

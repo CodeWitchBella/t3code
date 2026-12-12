@@ -20,8 +20,8 @@
         hash = "sha256-JA9NjEYOVegrRJqOtyMqB/hrkhRggg3CpcDyXLYlfq0=";
       };
 
-      # Static musl, as upstream's release binaries are; the jailer needs it, and the musl target
-      # picks Firecracker's seccomp filters for musl. Built like upstream's tools/release.sh:
+      # Static musl, as upstream's release binaries are; the musl target picks Firecracker's seccomp
+      # filters for musl. Built like upstream's tools/release.sh:
       # - nixpkgs' target rustflags replace the repository's [build] rustflags, so these restore
       #   its -Ccodegen-units=1 (without nixpkgs' forced frame pointers) and add a build ID;
       # - aws-lc-sys builds its bundled aws-lc with the repository's [env] (no jitter entropy, no
@@ -103,12 +103,6 @@
         dontFixup = true;
       };
 
-      binary =
-        name:
-        pkgs.runCommand name { } ''
-          install -m 0755 ${firecrackerBuild}/bin/${name} $out
-        '';
-
       # Fails unless Firecracker embeds the seccomp filters compiled from the musl target's JSON,
       # so a build that fell back to resources/seccomp/unimplemented.json (allow-all) never ships.
       firecracker =
@@ -187,7 +181,6 @@
         inherit firecracker;
         inherit f10-vm-launch;
         inherit bwrap;
-        jailer = binary "jailer";
       };
 
       apps.x86_64-linux.audit = {

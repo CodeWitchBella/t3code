@@ -70,7 +70,7 @@ const isServed = Effect.fn("mirror.isServed")(function* (url: string) {
 });
 
 /** Flake outputs built with cargo-auditable, whose embedded dependency list the audit checks. */
-const AUDITED_OUTPUTS = new Set(["firecracker", "jailer", "f10-vm-launch"]);
+const AUDITED_OUTPUTS = new Set(["firecracker", "f10-vm-launch"]);
 
 const flakeDirectory = Effect.flatMap(Effect.service(Path.Path), (path) =>
   path.fromFileUrl(new URL("../nix", import.meta.url)),
