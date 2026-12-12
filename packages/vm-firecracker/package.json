@@ -39,10 +39,6 @@
       "types": "./src/vmLayout.ts",
       "import": "./src/vmLayout.ts"
     },
-    "./legacy-jailer-script": {
-      "types": "./src/legacyJailerScript.ts",
-      "import": "./src/legacyJailerScript.ts"
-    },
     "./launcher-script": {
       "types": "./src/launcherScript.ts",
       "import": "./src/launcherScript.ts"

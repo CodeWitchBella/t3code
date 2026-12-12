@@ -143,7 +143,7 @@ revocation and ceilings hold, not what a full-scope session can do once issued.
   something T3 Code set up, when a root-installed `f10-vm-launch` gives its
   caller more than ptrace of a launcher they started already does, or when a
   VM runs contained while `vmRequireIsolation` is on, or below a level its
-  disk already ran at. `vm install-launcher` and `vm uninstall-jailer` run
+  disk already ran at. `vm install-launcher` and `vm uninstall-launcher` run
   as the user and print a shell script that the user runs as root with
   `sudo sh`: whatever prints it decides what root runs, so a script printed
   by an install the user can write (a checkout, a user-owned `node`) is only

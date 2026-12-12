@@ -76,16 +76,6 @@ apt-get install -y build-essential python3-dev
 
 Only the project folder's branch decides the setup, so an agent's change to `.f10/vm-setup.sh` on its own branch has no effect until it reaches that branch. A VM thread working on the project folder's own branch can push there, so treat its changes to the script like any other code you run.
 
-## Removing the jailer
-
-Older versions of F10 Code could run VMs under Firecracker's jailer, set up as root with `f10 vm install-jailer`. F10 Code no longer uses it: VMs run isolated or contained instead. If you installed it, first start each VM thread that ran jailed once, by sending it a message or opening its terminal: its VM then moves to `vm/slots` with its disk (a hibernated one starts fresh instead of resuming). A jailed VM only moves to the isolated level, so on a host that can't isolate VMs it doesn't start until the host can. Then remove the setup, as your user:
-
-```sh
-f10 vm uninstall-jailer | sudo sh -s -- --yes
-```
-
-It removes everything the jailer setup installed: the systemd service template, the polkit rule, the D-Bus policy file, the SELinux module, Firecracker and its jailer in `/usr/libexec/f10-vm`, the user IDs reserved for your VMs in `/etc/subuid` and `/etc/subgid`, and the old VM disks in `/var/lib/f10-vm`. `--yes` deletes those disks; with `--keep-data` instead, they stay in `/var/lib/f10-vm/<uid>` and the rest goes. With neither, it refuses while any are left. It leaves the [Ubuntu launcher setup](#isolated-vms-on-ubuntu) alone. Each user who installed the jailer runs it themselves.
-
 ## Isolated VMs on Ubuntu
 
 Ubuntu restricts user namespaces with AppArmor, doesn't install `newuidmap` and `newgidmap`, and opens `/dev/kvm` only to the `kvm` group, so out of the box VMs can't run isolated there, and not contained either. **Availability** shows the command that sets it up, run as your user:
