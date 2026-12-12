@@ -29,8 +29,10 @@ const BUILD_PREFIX = ".build-user-config-";
 const UNUSED_DRIVE_AGE = Duration.days(1);
 const quiet = () => Effect.void;
 // Never copied, wherever they turn up: Claude's own state and secrets, and Git's (tokens in
-// `.git/config`, and size).
+// `.git/config`, and size). Claude marks each plugin `.in_use/<pid>` per session: copied, every
+// session starting on the host would change the drive and cold-boot every hibernated VM.
 const DENIED_NAMES = new Set([
+  ".in_use",
   ".credentials.json",
   "settings.json",
   "settings.local.json",

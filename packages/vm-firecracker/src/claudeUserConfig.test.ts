@@ -70,6 +70,7 @@ const makeConfig = Effect.fn(function* () {
   for (const id of ["tool", "off", "project"]) {
     yield* write(`plugins/cache/market/${id}/1.0.0/.claude-plugin/plugin.json`, `{"name":"${id}"}`);
   }
+  yield* write("plugins/cache/market/tool/1.0.0/.in_use/4242", "{}\n");
   yield* write("plugins/data/tool-market/token", "plugin data\n");
   yield* write(
     "plugins/installed_plugins.json",
@@ -113,6 +114,7 @@ describe("claudeUserConfig", () => {
               ["skills/review/dangling", "unreadable"],
               ["skills/review/key", "link-outside"],
               ["skills/review/shared.md", "link-outside"],
+              ["plugins/cache/market/tool/1.0.0/.in_use", "denied"],
             ],
           );
         }).pipe(Effect.scoped),
